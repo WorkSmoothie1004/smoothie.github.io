@@ -1,0 +1,67 @@
+{
+  "manifest_version": 3,
+  "name": "이웃추가 도우미",
+  "short_name": "이웃추가",
+  "version": "0.2.0",
+  "description": "네이버 블로그 이웃·서로이웃 신청 과정을 대신 눌러 주는 접근성 보조 도구입니다.",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "storage",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://m.blog.naver.com/*",
+    "https://blog.naver.com/*",
+    "https://section.blog.naver.com/*",
+    "https://search.naver.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "이웃추가 도우미 열기"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://m.blog.naver.com/*"
+      ],
+      "js": [
+        "content/dialogs.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://m.blog.naver.com/*"
+      ],
+      "js": [
+        "lib.js",
+        "content/form.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "commands": {
+    "toggle-run": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "신청 시작 / 멈춤"
+    },
+    "open-panel": {
+      "suggested_key": {
+        "default": "Alt+Shift+N"
+      },
+      "description": "이웃추가 도우미 화면 열기"
+    }
+  }
+}

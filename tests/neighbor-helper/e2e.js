@@ -1,4 +1,4 @@
-// 이웃추가 도우미 동작 시험
+// 이웃추가 도우미 동작 시험 — PC 확장 프로그램
 //
 // 실제 네이버에는 접속하지 않습니다. 시험용 브라우저 안에서만 네이버 주소가
 // 이 컴퓨터의 "모형 서버"로 연결되도록 해 두고, 확장 프로그램이 순서대로
@@ -6,92 +6,17 @@
 //
 //   node tests/neighbor-helper/e2e.js
 //
-// 모형 페이지는 네이버 모바일 이웃추가 화면을 기억에 의존해 흉내 낸 것이므로,
+// 모형 페이지(mock.js)는 네이버 모바일 이웃추가 화면을 기억에 의존해 흉내 낸 것이므로,
 // 이 시험을 통과해도 실제 네이버 화면에서의 동작까지 보장하지는 않습니다.
 
 const { chromium } = require('playwright');
 const fs = require('fs');
-const https = require('https');
-const { execFileSync } = require('child_process');
 const os = require('os');
 const path = require('path');
+const { startMock } = require('./mock');
 
 const SRC = path.resolve(__dirname, '../../neighbor-helper');
 const SHOTS = process.env.SHOTS_DIR || '';
-
-// ---------- 모형 페이지 ----------
-const page = (body) =>
-  '<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>이웃추가</title></head><body>' + body + '</body></html>';
-
-const classic = (id, onSubmit) =>
-  page(`
-<div class="header"><a href="#" class="btn_cancel">취소</a><h1>이웃추가</h1><a href="#" class="btn_ok" id="ok">확인</a></div>
-<form id="buddyAddForm">
-  <input type="radio" name="relation" id="buddyRadio" checked><label for="buddyRadio">이웃</label>
-  <input type="radio" name="relation" id="bothBuddyRadio"><label for="bothBuddyRadio">서로이웃</label>
-  <div id="msgwrap" style="display:none"><textarea class="textarea_t1" maxlength="200">우리 서로이웃해요~</textarea></div>
-</form>
-<script>
-  const both = document.getElementById('bothBuddyRadio');
-  const wrap = document.getElementById('msgwrap');
-  document.forms[0].addEventListener('change', () => { wrap.style.display = both.checked ? 'block' : 'none'; });
-  let sent = false;
-  document.getElementById('ok').addEventListener('click', async (e) => {
-    e.preventDefault();
-    if (sent) return; sent = true;
-    const type = both.checked ? 'both' : 'oneway';
-    const msg = both.checked ? document.querySelector('textarea').value : '';
-    ${onSubmit}
-  });
-  const submit = (type, msg) => fetch('/__submit?id=${id}&type=' + type + '&msg=' + encodeURIComponent(msg));
-</script>`);
-
-const FORMS = {
-  // 예전부터 알려진 구조: 알림창으로 결과를 알리고 블로그로 이동
-  ok: (id) => classic(id, `await submit(type, msg); alert('서로이웃을 신청하였습니다.'); location.href = '/${id}';`),
-  // 확인 창을 한 번 더 띄우는 구조
-  cfm: (id) => classic(id, `if (!confirm('서로이웃을 신청하시겠습니까?')) return; await submit(type, msg); alert('신청이 완료되었습니다.'); location.href = '/${id}';`),
-  // 네이버의 하루 한도 안내
-  limit: (id) => classic(id, `alert('하루에 신청 가능한 이웃수를 초과하였습니다. 내일 다시 시도해 주세요.');`),
-  // 이미 신청해 둔 사람
-  already: (id) => classic(id, `await submit(type, msg);`) + `<script>alert('이미 서로이웃 신청이 진행중입니다.');</script>`,
-  // 서로이웃을 받지 않는 블로그
-  nob: (id) => classic(id, `await submit(type, msg); alert('이웃으로 추가하였습니다.'); location.href = '/${id}';`).replace('id="bothBuddyRadio"', 'id="bothBuddyRadio" disabled'),
-  // 아이디·클래스가 전혀 다른 새 구조: 글자만 보고 찾아야 하고, 입력 이벤트가 없으면 값이 반영되지 않음
-  alt: (id) =>
-    page(`
-<main>
-  <label><input type="radio" name="t" value="1" checked><span>이웃</span></label>
-  <label><input type="radio" name="t" value="2"><span>서로이웃</span></label>
-  <textarea placeholder="메시지를 입력하세요"></textarea>
-  <button type="button" class="x1"><span>취소</span></button>
-  <button type="button" class="x2"><span>확인</span></button>
-</main>
-<script>
-  const model = { msg: '', type: 'oneway' };
-  document.querySelector('textarea').addEventListener('input', (e) => { model.msg = e.target.value; });
-  document.querySelectorAll('input[name=t]').forEach((r) => r.addEventListener('change', () => { model.type = r.value === '2' ? 'both' : 'oneway'; }));
-  document.querySelector('.x2').addEventListener('click', async () => {
-    await fetch('/__submit?id=${id}&type=' + model.type + '&msg=' + encodeURIComponent(model.msg));
-    document.querySelector('main').innerHTML = '<p>서로이웃 신청이 완료되었습니다.</p>';
-  });
-</script>`),
-  // 로그인이 풀린 경우
-  login: () => page(`<script>location.replace('https://nid.naver.com/nidlogin.login?url=x');</script>`),
-  // 네이버가 주소를 바꿔 다른 화면으로 보내는 경우
-  moved: (id) => page(`<script>location.replace('https://blog.naver.com/BuddyAdd.naver?blogId=${id}');</script>`),
-  // 전혀 알아볼 수 없는 화면
-  weird: () => page(`<h1>블로그</h1><p>오늘의 글</p><a href="#" class="btn_more">더보기</a>`),
-};
-
-const SEARCH = page(`
-<a href="https://blog.naver.com/found_one/223000000001">글 하나</a>
-<a href="https://blog.naver.com/found_one">같은 사람</a>
-<a href="https://m.blog.naver.com/PostView.naver?blogId=found_two&logNo=1">글 둘</a>
-<a href="https://blog.naver.com/PostView.naver?blogId=Found_Three&logNo=2">글 셋</a>
-<a href="https://blog.naver.com/me_myself/1">내 글</a>
-<a href="https://blog.naver.com/PostList.naver">목록</a>
-<a href="https://cafe.naver.com/somecafe">카페</a>`);
 
 // ---------- 시험 도구 ----------
 let failed = 0;
@@ -108,47 +33,14 @@ const check = (name, cond, extra) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nbh-'));
   const ext = path.join(tmp, 'ext');
   fs.cpSync(SRC, ext, { recursive: true });
-  const bg = path.join(ext, 'background.js');
-  const srcBg = fs.readFileSync(bg, 'utf8');
-  if (!srcBg.includes('intervalMinSec: 15')) throw new Error('간격 상수를 찾지 못했어요');
-  fs.writeFileSync(bg, srcBg.replace('intervalMinSec: 15', 'intervalMinSec: 1'));
+  const libFile = path.join(ext, 'lib.js');
+  const libSrc = fs.readFileSync(libFile, 'utf8');
+  if (!libSrc.includes('intervalMinSec: 15')) throw new Error('간격 상수를 찾지 못했어요');
+  fs.writeFileSync(libFile, libSrc.replace('intervalMinSec: 15', 'intervalMinSec: 1'));
 
-  // 모형 서버 (임시 인증서)
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=mock',
-    '-keyout', path.join(tmp, 'key.pem'), '-out', path.join(tmp, 'cert.pem')], { stdio: 'ignore' });
-  const submits = [];
-  const server = https.createServer(
-    { key: fs.readFileSync(path.join(tmp, 'key.pem')), cert: fs.readFileSync(path.join(tmp, 'cert.pem')) },
-    (req, res) => {
-      const host = String(req.headers.host || '').split(':')[0];
-      const url = new URL(req.url, 'https://' + host);
-      const html = (body) => {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        res.end(body);
-      };
-      if (host === 'm.blog.naver.com') {
-        if (url.pathname === '/__submit') {
-          submits.push({ id: url.searchParams.get('id'), type: url.searchParams.get('type'), msg: url.searchParams.get('msg') });
-          res.writeHead(200, { 'content-type': 'text/plain' });
-          return res.end('ok');
-        }
-        if (url.pathname.startsWith('/BuddyAddForm')) {
-          const id = url.searchParams.get('blogId') || '';
-          const make = FORMS[id.split('_')[0]] || FORMS.weird;
-          return html(make(id));
-        }
-        return html(page('<h1>블로그 홈</h1>'));
-      }
-      if (host === 'nid.naver.com') return html(page('<h1>로그인</h1><input type="password">'));
-      if (host === 'blog.naver.com') return html(page('<h1>이웃추가 (PC 화면)</h1>'));
-      if (host === 'search.naver.com') return html(SEARCH);
-      res.writeHead(404);
-      res.end();
-    }
-  );
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const port = server.address().port;
-  const map = ['m.blog.naver.com', 'blog.naver.com', 'nid.naver.com', 'search.naver.com'].map((h) => 'MAP ' + h + ' 127.0.0.1:' + port).join(', ');
+  const mock = await startMock(tmp);
+  const submits = mock.submits;
+
 
   const ctx = await chromium.launchPersistentContext(path.join(tmp, 'profile'), {
     channel: 'chromium',
@@ -157,9 +49,7 @@ const check = (name, cond, extra) => {
     args: [
       '--disable-extensions-except=' + ext,
       '--load-extension=' + ext,
-      '--no-proxy-server',
-      '--host-resolver-rules=' + map + ', MAP * ~NOTFOUND',
-      '--ignore-certificate-errors',
+      ...mock.chromeArgs,
     ],
   });
 
@@ -191,7 +81,7 @@ const check = (name, cond, extra) => {
   // --- A. 여러 경우가 섞인 목록 ---
   console.log('A. 여러 경우가 섞인 목록');
   await reset({ message: '안녕하세요, 반가워요!' });
-  await addIds(['ok_a1', 'alt_b2', 'nob_c3', 'already_d4', 'weird_e5', 'cfm_f6', 'limit_g7', 'ok_h8']);
+  await addIds(['ok_a1', 'alt_b2', 'nob_c3', 'already_d4', 'gone_d5', 'weird_e5', 'cfm_f6', 'limit_g7', 'ok_h8']);
   if (SHOTS) await panel.screenshot({ path: path.join(SHOTS, 'panel-queue.png'), fullPage: true });
   let s = await runToEnd(90000);
   let L = byId(s.log);
@@ -199,6 +89,7 @@ const check = (name, cond, extra) => {
   check('새 구조(글자로 찾기): 신청 완료', L.alt_b2 && L.alt_b2.status === 'ok', L.alt_b2);
   check('서로이웃 안 받는 블로그: 건너뜀', L.nob_c3 && L.nob_c3.status === 'skipped', L.nob_c3);
   check('이미 신청 중: 표시만 하고 넘어감', L.already_d4 && L.already_d4.status === 'already', L.already_d4);
+  check('알림 뒤 바로 다른 화면으로 가도 문구를 놓치지 않음', L.gone_d5 && L.gone_d5.status === 'already', L.gone_d5);
   check('알 수 없는 화면: 누르지 않고 기록', L.weird_e5 && L.weird_e5.status === 'layout' && !!L.weird_e5.diag, L.weird_e5);
   check('확인 창이 뜨는 구조: 신청 완료', L.cfm_f6 && L.cfm_f6.status === 'ok', L.cfm_f6);
   check('네이버 한도 안내: 멈춤', L.limit_g7 && L.limit_g7.status === 'limit' && !s.run.active, L.limit_g7);
@@ -340,7 +231,7 @@ const check = (name, cond, extra) => {
   await manual.close();
 
   await ctx.close();
-  server.close();
+  mock.close();
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(failed ? '\n실패 ' + failed + '건' : '\n모두 통과');
   process.exit(failed ? 1 : 0);

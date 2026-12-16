@@ -2,29 +2,16 @@
 const $ = (id) => document.getElementById(id);
 const ask = (msg) => chrome.runtime.sendMessage(msg);
 
-const DEFAULTS = { mode: 'both', fallbackOneway: false, message: '', dailyLimit: 30, intervalSec: 30, dryRun: false, myId: '' };
-const LIMITS = { dailyMax: 100, intervalMinSec: 15, intervalMaxSec: 300 };
-const SAMPLES = [
-  '안녕하세요! 글 잘 읽었어요. 서로이웃으로 자주 소통하고 싶어요 :)',
-  '안녕하세요. 관심사가 비슷해서 서로이웃 신청드려요. 좋은 글 감사합니다.',
-  '반갑습니다! 블로그 구경 잘 했어요. 서로이웃 하며 인사 나누어요.',
-];
+const L = NBH_LIB;
+const DEFAULTS = L.DEFAULT_SETTINGS;
+const LIMITS = L.LIMITS;
+const SAMPLES = L.SAMPLES;
 
 let state = { settings: DEFAULTS, queue: [], log: [], run: { active: false }, daily: { count: 0 } };
 let sampleIdx = 0;
 
-const dateKey = (d = new Date()) =>
-  d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-
 async function refresh() {
-  const s = await chrome.storage.local.get(['settings', 'queue', 'log', 'run', 'daily']);
-  state = {
-    settings: Object.assign({}, DEFAULTS, s.settings || {}),
-    queue: s.queue || [],
-    log: s.log || [],
-    run: Object.assign({ active: false, note: '', job: null, nextAt: 0 }, s.run || {}),
-    daily: s.daily && s.daily.date === dateKey() ? s.daily : { count: 0 },
-  };
+  state = L.normalizeState(await chrome.storage.local.get(['settings', 'queue', 'log', 'run', 'daily']));
   render();
 }
 
@@ -163,12 +150,7 @@ $('btn-stop').addEventListener('click', () => ask({ type: 'stop' }));
 const say = (el, text) => {
   el.textContent = text;
 };
-const summary = (r) => {
-  if (!r || r.error) return '모으지 못했어요. ' + ((r && r.error) || '');
-  if (r.empty) return '검색어를 먼저 넣어 주세요.';
-  if (!r.added && !r.known) return '새로 찾은 블로그가 없어요.';
-  return r.added + '명을 목록에 넣었어요.' + (r.known ? ' (이미 있거나 처리한 ' + r.known + '명은 뺐어요)' : '');
-};
+const summary = L.collectSummary;
 async function busy(btn, label, fn) {
   const old = btn.textContent;
   btn.disabled = true;
@@ -228,12 +210,7 @@ twoStep($('btn-clear-history'), async () => {
 
 // ---------- 진단 정보 ----------
 $('btn-diag').addEventListener('click', async () => {
-  const rows = state.log.slice(0, 15).map((e) => ({ status: e.status, detail: e.detail, kind: e.kind, diag: e.diag }));
-  const text = JSON.stringify(
-    { tool: '이웃추가 도우미 ' + chrome.runtime.getManifest().version, browser: navigator.userAgent, recent: rows },
-    null,
-    1
-  );
+  const text = L.diagText(state.log, chrome.runtime.getManifest().version);
   try {
     await navigator.clipboard.writeText(text);
     say($('log-msg'), '진단 정보를 복사했어요. 그대로 붙여 넣어 보내 주세요. (블로그 아이디와 인사말은 넣지 않았고, 네이버가 보여 준 안내 문구와 화면 구조만 들어 있어요)');

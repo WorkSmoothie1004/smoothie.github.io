@@ -3,6 +3,8 @@ import { el, bus, toast, randomSeed } from '../lib/util.js';
 import { listAssets, addImageAsset } from '../lib/assets.js';
 import { cloudEngine } from '../engines/cloud.js';
 import { localEngine } from '../engines/sdturbo.js';
+import { comfyEngine, pickCheckpoint } from '../engines/comfy-image.js';
+import { comfyInfo, saveComfySettings, localAccessState, addressKind } from '../engines/comfy.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { state, saveState } from '../state.js';
 import { assetCard } from './cards.js';
@@ -30,7 +32,7 @@ export const IMAGE_SIZES = [
   { id: '3:4', name: '3:4', width: 864, height: 1152 },
 ];
 
-const ENGINES = { cloud: cloudEngine, local: localEngine };
+const ENGINES = { cloud: cloudEngine, local: localEngine, comfy: comfyEngine };
 
 /**
  * 프롬프트로 이미지 한 장을 만들어 갤러리에 저장한다. (영상 탭의 '텍스트→영상'에서도 사용)
@@ -95,16 +97,39 @@ export function initImageTab(root) {
     );
 
   const sizeRow = chipRow(IMAGE_SIZES, () => ui.size, (v) => (ui.size = v));
-  const updateEngine = async () => {
+  // 내 PC 엔진: ComfyUI에 있는 그림 모델 중 하나를 고른다
+  const ckpt = el('select', { id: 'img-ckpt', 'aria-label': '그림 모델', onchange: () => saveComfySettings({ ckpt: ckpt.value }) });
+  const ckptRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '그림 모델 (ComfyUI의 models/checkpoints)'), ckpt);
+  const fillCheckpoints = (info) => {
+    const list = info?.lists?.checkpoints || [];
+    ckpt.replaceChildren(...list.map((n) => el('option', { value: n }, n)));
+    const chosen = pickCheckpoint(info);
+    if (chosen) ckpt.value = chosen;
+  };
+  bus.on('comfy:changed', fillCheckpoints);
+
+  const updateEngine = async ({ byUser = false } = {}) => {
     const eng = ENGINES[state.engine] || cloudEngine;
     engineNote.textContent = eng.note;
     engineNote.classList.remove('warn');
     sizeRow.classList.toggle('disabled', state.engine === 'local');
+    ckptRow.hidden = state.engine !== 'comfy';
     saveState();
     if (state.engine === 'local') {
       const res = await localEngine.check();
       if (!res.ok && state.engine === 'local') {
         engineNote.textContent = `⚠ ${res.reason} 「무료 클라우드」 엔진을 사용해 주세요.`;
+        engineNote.classList.add('warn');
+      }
+    } else if (state.engine === 'comfy') {
+      fillCheckpoints(comfyInfo());
+      // 사이트를 열자마자 브라우저의 허용 창이 뜨지 않게, 직접 눌렀을 때나 이미 허용된 때만 연결해 본다
+      if (!byUser && addressKind(location.origin) === 'public' && (await localAccessState()) !== 'granted') return;
+      const res = await comfyEngine.check();
+      if (state.engine !== 'comfy') return;
+      fillCheckpoints(res.info);
+      if (!res.ok) {
+        engineNote.textContent = `⚠ ${res.reason}${res.info ? '' : ' 「AI 영상」 탭에서 연결을 먼저 확인해 주세요.'}`;
         engineNote.classList.add('warn');
       }
     }
@@ -133,11 +158,12 @@ export function initImageTab(root) {
       ),
       el('div', { class: 'field-label' }, '생성 엔진'),
       chipRow(
-        [{ id: 'cloud', name: '☁ 무료 클라우드' }, { id: 'local', name: '💻 내 기기 (WebGPU)' }],
+        [{ id: 'cloud', name: '☁ 무료 클라우드' }, { id: 'local', name: '💻 브라우저 안 (WebGPU)' }, { id: 'comfy', name: '🖥 내 PC (ComfyUI)' }],
         () => state.engine,
-        (v) => { state.engine = v; updateEngine(); },
+        (v) => { state.engine = v; updateEngine({ byUser: true }); },
         'engine-chips'
       ),
+      ckptRow,
       engineNote,
       goBtn,
       cancelBtn,
@@ -194,7 +220,7 @@ export function initImageTab(root) {
     } catch (e) {
       if (e.name === 'AbortError') status.textContent = '취소했습니다.';
       else {
-        console.error(e);
+        console.warn('[image]', e); // 사용자에게는 알림창으로 알린다
         status.textContent = '';
         toast(e.message, 'error', 7000);
       }

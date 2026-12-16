@@ -1,7 +1,11 @@
 // 자동 점검: 실제 브라우저(Chromium)에서 앱을 띄워 핵심 기능이 동작하는지 확인한다.
 //   node tests/smoke.mjs            오프라인 점검 (외부 요청 차단, 간이 깊이 사용)
 //   node tests/smoke.mjs --online   AI 깊이 모델(Hugging Face)까지 실제로 내려받아 점검
+//   node tests/smoke.mjs --comfy=http://127.0.0.1:8188
+//                                   내 PC에 켜 둔 진짜 ComfyUI로 연결 시험까지 점검 (앱을 8080 포트로 띄운다.
+//                                   ComfyUI는 `--enable-cors-header http://127.0.0.1:8080` 으로 켜 둘 것)
 import { startServer } from './server.mjs';
+import { startMockComfy } from './mock-comfy.mjs';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,6 +15,7 @@ import path from 'node:path';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 const ONLINE = process.argv.includes('--online');
+const REAL_COMFY = process.argv.find((a) => a.startsWith('--comfy='))?.slice('--comfy='.length) || '';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'smoothie-test-'));
 
 const results = [];
@@ -27,7 +32,9 @@ async function step(name, fn) {
 }
 const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
 
-const { server, url } = await startServer();
+const { server, url } = await startServer(REAL_COMFY ? 8080 : 0);
+const mock = await startMockComfy(); // 가짜 ComfyUI (내 PC 연결 점검용)
+const mockHost = mock.url.replace('http://', '');
 const launch = { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] };
 if (ONLINE && process.env.HTTPS_PROXY) launch.proxy = { server: process.env.HTTPS_PROXY, bypass: '127.0.0.1,localhost' };
 const browser = await chromium.launch(launch);
@@ -35,7 +42,10 @@ const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, a
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
-page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource|net::ERR/.test(m.text())) errors.push(m.text()); });
+// 가짜 ComfyUI를 일부러 꺼 두거나 막아 둔 동안 브라우저가 남기는 연결 실패 기록은 오류로 치지 않는다(앱이 안내문으로 처리한다)
+page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource|net::ERR/.test(m.text()) && !m.text().includes(mockHost)) errors.push(m.text()); });
+// 내 PC 주소의 기본값(8188)에 진짜 ComfyUI가 떠 있어도 점검이 흔들리지 않게, 처음부터 가짜 서버를 가리키게 한다
+await ctx.addInitScript((u) => { if (!localStorage.getItem('smoothie:comfy:v1')) localStorage.setItem('smoothie:comfy:v1', JSON.stringify({ url: u })); }, mock.url);
 if (!ONLINE) await page.route((u) => !/^http:\/\/127\.0\.0\.1/.test(u.href), (r) => r.abort());
 
 // ── 페이지 안에서 쓰는 도우미
@@ -96,7 +106,7 @@ await step('앱이 오류 없이 열린다', async () => {
   const info = await page.evaluate(() => ({ renderer: !!window.__smoothie.stage.renderer, err: window.__smoothie.stage.error }));
   assert(info.renderer, 'WebGL2 렌더러 생성 실패: ' + info.err);
   await page.evaluate(() => { localStorage.clear(); });
-  for (const t of ['video', 'scene', 'gallery', 'image']) { await page.click(`.tabs button[data-tab=${t}]`); assert(await page.isVisible(`#tab-${t}`), `${t} 탭이 보이지 않음`); }
+  for (const t of ['video', 'ai', 'scene', 'gallery', 'image']) { await page.click(`.tabs button[data-tab=${t}]`); assert(await page.isVisible(`#tab-${t}`), `${t} 탭이 보이지 않음`); }
   assert(!errors.length, '콘솔 오류: ' + errors.join(' | '));
 });
 
@@ -323,6 +333,303 @@ await step('텍스트→영상: 프롬프트로 장면을 그려 바로 샷으�
   await page.unroute('https://image.pollinations.ai/**');
 });
 
+// ── 내 PC 연결 (ComfyUI). 가짜 서버로 흐름을 보고, 진짜 서버는 --comfy 로 본다.
+const pngSize = (buf) => ({ w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) });
+const aiText = (sel) => page.locator(sel).textContent();
+const waitText = (sel, re, timeout = 20000) => page.waitForFunction(([sel, src]) => new RegExp(src).test(document.querySelector(sel)?.textContent || ''), [sel, re.source], { timeout });
+const waitToast = (re, timeout = 20000) => page.waitForFunction((src) => [...document.querySelectorAll('.toast')].some((t) => new RegExp(src).test(t.textContent)), re.source, { timeout });
+const aiIdle = () => page.waitForFunction(() => !document.querySelector('#ai-go').hidden, null, { timeout: 30000 });
+const newestAsset = (kind) => page.evaluate(async (kind) => {
+  const a = (await (await import('./src/lib/assets.js')).listAssets()).find((x) => x.kind === kind);
+  if (!a) return null;
+  const bmp = await createImageBitmap(kind === 'image' ? a.blob : a.thumb);
+  const c = new OffscreenCanvas(bmp.width, bmp.height);
+  const x = c.getContext('2d');
+  x.drawImage(bmp, 0, 0);
+  return { id: a.id, meta: a.meta, width: a.width, height: a.height, type: a.blob.type, size: a.blob.size, corner: Array.from(x.getImageData(4, 4, 1, 1).data.slice(0, 3)) };
+}, kind);
+const lastJob = () => mock.state.prompts.at(-1)?.workflow;
+const nodeOf = (wf, cls) => Object.values(wf || {}).find((n) => n.class_type === cls);
+
+await step('내 PC 연결: 꺼져 있을 때와 막혀 있을 때를 가려서 안내한다', async () => {
+  const origin = new URL(url).origin;
+  await page.click('.tabs button[data-tab=ai]');
+  await page.waitForFunction(() => !document.querySelector('#ai-connect').disabled);
+  // ① 아무것도 없는 주소 (방금 닫은 포트)
+  const gone = await startMockComfy();
+  gone.close();
+  await page.fill('#ai-url', gone.url.replace('http://', ''));
+  await page.click('#ai-connect');
+  await waitText('#ai-conn-status', /ComfyUI를 찾지 못했습니다/);
+  assert((await page.inputValue('#ai-url')) === gone.url, '주소를 http:// 꼴로 다듬지 않음: ' + (await page.inputValue('#ai-url')));
+  assert((await aiText('#ai-conn-chip')) === '연결 안 됨', '연결되지 않았는데 연결됨으로 표시');
+  // ② 켜져 있지만 이 사이트를 막고 있는 ComfyUI (기본 상태)
+  mock.state.cors = null;
+  await page.fill('#ai-url', mock.url);
+  await page.click('#ai-connect');
+  await waitText('#ai-conn-status', /--enable-cors-header/);
+  assert(await page.evaluate(() => document.querySelector('#ai-guide').open), '막혔을 때 준비 안내를 펼쳐 주지 않음');
+  const cmd = await aiText('#ai-command');
+  assert(cmd === `python main.py --enable-cors-header ${origin}`, '실행 명령에 이 사이트 주소가 들어 있지 않음: ' + cmd);
+  assert(!mock.state.prompts.length && !mock.state.uploads.length, '연결도 안 됐는데 작업을 보냄');
+});
+
+await step('내 PC 연결: 연결되면 그래픽 카드와 모델 파일 유무를 보여 준다', async () => {
+  mock.state.cors = new URL(url).origin;
+  mock.state.models = false;
+  await page.click('#ai-connect');
+  await waitText('#ai-conn-chip', /연결됨/);
+  const chip = await aiText('#ai-conn-chip');
+  assert(chip === '연결됨 · Mock RTX 4070 · 12GB', '그래픽 카드 표시가 예상과 다름: ' + chip);
+  assert((await page.locator('#ai-models li.no').count()) === 3, '없는 모델 파일 3개를 알려 주지 않음');
+  const links = await page.locator('#ai-models li.no a').evaluateAll((as) => as.map((a) => a.href));
+  assert(links.length === 3 && links.every((h) => h.startsWith('https://huggingface.co/Comfy-Org/')), '모델 내려받기 주소가 없음: ' + links.join(' '));
+  mock.state.models = true;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => document.querySelectorAll('#ai-models li.ok').length === 3);
+  assert((await aiText('#ai-models')).includes('wan2.2_vae.safetensors'), '찾은 모델 파일 이름을 보여 주지 않음');
+});
+
+let aiVideoId;
+await step('AI 영상: 시작 이미지와 프롬프트를 내 PC로 보내고, 돌아온 영상을 갤러리에 넣는다', async () => {
+  await page.evaluate((id) => window.__smoothie.bus.emit('ai:start', id), imgA);
+  await page.waitForFunction(() => !document.querySelector('#ai-start img').hidden);
+  await page.fill('#ai-prompt', '소녀가 손을 흔든다');
+  await page.click('#ai-size [data-id="port-s"]');
+  await page.click('#ai-length [data-id="73"]');
+  await page.fill('#ai-seed', '4242');
+  mock.state.pollsBeforeDone = 3;
+  const before = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitText('#ai-status', /장면을 그리는 중 3\/20 · \d+초 지남/); // 웹소켓으로 온 진행 상황 + 지난 시간
+  assert(await page.isVisible('#ai-cancel'), '만드는 동안 취소 버튼이 없음');
+  await waitText('#ai-status', /완료! 갤러리에 저장했습니다 \(영상 1개\)/, 30000);
+  assert(mock.state.prompts.length === before + 1, '작업을 한 번만 보내야 함');
+  const wf = lastJob();
+  const classes = Object.values(wf).map((n) => n.class_type).sort().join(',');
+  assert(classes === 'CLIPLoader,CLIPTextEncode,CLIPTextEncode,CreateVideo,KSampler,LoadImage,ModelSamplingSD3,SaveVideo,UNETLoader,VAEDecode,VAELoader,Wan22ImageToVideoLatent', '워크플로 노드 구성이 예상과 다름: ' + classes);
+  const lat = nodeOf(wf, 'Wan22ImageToVideoLatent').inputs;
+  assert(lat.width === 480 && lat.height === 832 && lat.length === 73 && Array.isArray(lat.start_image), '크기·길이·시작 이미지가 제대로 들어가지 않음: ' + JSON.stringify(lat));
+  const ks = nodeOf(wf, 'KSampler').inputs;
+  assert(ks.seed === 4242 && ks.steps === 20, '시드·횟수가 예상과 다름: ' + JSON.stringify(ks));
+  assert(wf[ks.positive[0]].inputs.text === 'A small boat on the sea at sunset', '프롬프트를 영어로 옮겨 보내지 않음: ' + wf[ks.positive[0]].inputs.text);
+  assert(nodeOf(wf, 'UNETLoader').inputs.unet_name === 'wan2.2_ti2v_5B_fp16.safetensors' && nodeOf(wf, 'VAELoader').inputs.vae_name === 'wan2.2_vae.safetensors', '찾은 모델 파일을 쓰지 않음');
+  const up = mock.state.uploads.at(-1);
+  assert(nodeOf(wf, 'LoadImage').inputs.image === up.name, '올린 그림 이름과 워크플로의 그림 이름이 다름');
+  const size = pngSize(up.bytes);
+  assert(size.w === 480 && size.h === 832, `시작 이미지를 영상 크기에 맞춰 보내지 않음: ${size.w}×${size.h}`);
+  assert(mock.state.wsClients > 0, '진행 상황용 웹소켓에 붙지 않음');
+  const v = await newestAsset('video');
+  aiVideoId = v.id;
+  assert(v.meta.engine === 'comfy' && v.meta.model === 'wan2.2-5b' && v.meta.width === 320 && v.meta.height === 192 && Math.abs(v.meta.duration - 1) < 0.1, '영상 정보가 예상과 다름: ' + JSON.stringify(v.meta));
+  assert(v.meta.prompt === '소녀가 손을 흔든다' && v.meta.promptEn === 'A small boat on the sea at sunset' && v.meta.seed === 4242 && v.meta.startFrom === imgA, '프롬프트·시드·시작 이미지 기록이 빠짐');
+  assert(v.type === 'video/mp4' && v.size > 3000, '영상 파일이 온전하지 않음');
+  assert(v.corner[2] > 150 && v.corner[0] < 90, '썸네일이 영상의 첫 장면(파랑)이 아님: ' + v.corner);
+  assert((await page.locator(`#ai-results .card-video[data-id="${v.id}"]`).count()) === 1, '만든 영상이 결과 목록에 없음');
+  assert((await aiText('#ai-translated')).includes('영어로 옮김'), '번역 결과를 보여 주지 않음');
+});
+
+await step('AI 영상: 이어 만들기는 영상의 마지막 장면을 시작 이미지로 넣는다', async () => {
+  await page.locator(`#ai-results .card[data-id="${aiVideoId}"] [data-act="continue"]`).click();
+  await waitToast(/마지막 장면을 시작 이미지로/);
+  const img = await newestAsset('image');
+  assert(img.meta.source === 'snapshot' && img.meta.from === aiVideoId, '마지막 장면 그림의 기록이 예상과 다름: ' + JSON.stringify(img.meta));
+  assert(img.width === 320 && img.height === 192, `마지막 장면 크기가 다름: ${img.width}×${img.height}`);
+  assert(img.corner[0] > 180 && img.corner[2] < 90, '꺼낸 장면이 영상의 마지막 장면(주황)이 아님: ' + img.corner);
+  // 그 그림으로 한 번 더 만들면, 방금 꺼낸 장면이 내 PC로 올라가야 한다
+  await page.click('#ai-go');
+  await waitText('#ai-status', /완료!/, 30000);
+  assert(mock.state.uploads.at(-1).name === `smoothie-${img.id}.png`, '이어 만들기 때 마지막 장면을 보내지 않음: ' + mock.state.uploads.at(-1).name);
+});
+
+await step('AI 영상: 메모리 부족·취소·모델 없음을 알기 쉽게 알린다', async () => {
+  // ① 그래픽 카드 메모리 부족
+  mock.state.failWith = 'oom';
+  await page.click('#ai-go');
+  await waitToast(/그래픽 카드 메모리가 모자랍니다/, 30000);
+  await aiIdle();
+  mock.state.failWith = null;
+  // ② 취소: 내가 보낸 작업만 멈춘다
+  mock.state.pollsBeforeDone = 1e6;
+  const sent = mock.state.prompts.length;
+  const videos = await cardCount('#ai-results');
+  await page.click('#ai-go');
+  await waitText('#ai-status', /장면을 그리는 중/);
+  await page.click('#ai-cancel');
+  await waitText('#ai-status', /취소했습니다/);
+  const t0 = Date.now();
+  while (mock.state.lastCancel?.path !== '/interrupt' && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
+  assert(mock.state.prompts.length === sent + 1, '취소할 작업이 보내지지 않았음');
+  assert(mock.state.lastCancel?.path === '/interrupt' && mock.state.lastCancel.body.prompt_id === mock.state.prompts.at(-1).id, '내 작업 번호로 중단을 요청하지 않음: ' + JSON.stringify(mock.state.lastCancel));
+  assert(mock.state.calls.includes('POST /queue'), '대기 줄에서 내 작업을 빼지 않음');
+  assert((await cardCount('#ai-results')) === videos, '취소했는데 결과가 늘어남');
+  mock.state.pollsBeforeDone = 2;
+  // ②-2 ComfyUI가 도중에 꺼졌다 다시 켜져 작업이 사라지면, 끝없이 기다리지 않고 알린다
+  mock.state.forget = true;
+  const lost = await page.evaluate(async (base) => {
+    const { runWorkflow } = await import('./src/engines/comfy.js');
+    const { testVideo } = await import('./src/engines/comfy-workflows.js');
+    try {
+      await runWorkflow(base, testVideo({ image: 'x.png' }), { lostCheckEvery: 2 });
+      return { ok: true };
+    } catch (e) {
+      return { kind: e.kind, message: e.message };
+    }
+  }, mock.url);
+  mock.state.forget = false;
+  assert(lost.kind === 'failed' && /작업이 사라졌습니다/.test(lost.message), '사라진 작업을 알아채지 못함: ' + JSON.stringify(lost));
+  // 반대로, 오래 걸릴 뿐 줄에 남아 있는 작업은 사라졌다고 하지 않는다
+  mock.state.pollsBeforeDone = 5;
+  const slow = await page.evaluate(async (base) => {
+    const { runWorkflow } = await import('./src/engines/comfy.js');
+    const { testVideo } = await import('./src/engines/comfy-workflows.js');
+    try {
+      const out = await runWorkflow(base, testVideo({ image: 'x.png' }), { lostCheckEvery: 2 });
+      return { kinds: out.map((r) => r.kind) };
+    } catch (e) {
+      return { kind: e.kind, message: e.message };
+    }
+  }, mock.url);
+  mock.state.pollsBeforeDone = 2;
+  assert(slow.kinds?.[0] === 'video', '줄에 남아 있는 작업을 끝까지 기다리지 않음: ' + JSON.stringify(slow));
+  // ③ 모델 파일이 없으면 작업을 보내지 않고 무엇을 받아야 하는지 알려 준다
+  mock.state.models = false;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => document.querySelectorAll('#ai-models li.no').length === 3);
+  const n = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitToast(/영상 모델 파일이 없습니다: wan2\.2_ti2v_5B_fp16\.safetensors/);
+  await aiIdle();
+  assert(mock.state.prompts.length === n, '모델이 없는데도 작업을 보냄');
+  mock.state.models = true;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => document.querySelectorAll('#ai-models li.ok').length === 3);
+});
+
+await step('내 워크플로: 프롬프트·시작 이미지·시드 자리를 찾아 바꿔 끼운다', async () => {
+  const unit = await page.evaluate(async () => {
+    const { parseWorkflow, fillWorkflow } = await import('./src/engines/comfy-workflows.js');
+    const tokens = parseWorkflow(JSON.stringify({
+      1: { class_type: 'CLIPTextEncode', inputs: { text: 'masterpiece, {{prompt}}' } },
+      2: { class_type: 'LoadImage', inputs: { image: '{{image}}' } },
+      3: { class_type: 'KSampler', inputs: { seed: '{{ seed }}', steps: 8 } },
+    }));
+    // 표시 없는 파일: 샘플러 → (조건 노드) → 글 노드로 거슬러 올라가 찾아야 한다 (Wan 2.1 그림→영상 모양)
+    const autoSrc = {
+      p: { class_type: 'CLIPTextEncode', inputs: { text: 'old positive', clip: ['c', 0] } },
+      n: { class_type: 'CLIPTextEncode', inputs: { text: 'old negative', clip: ['c', 0] } },
+      w: { class_type: 'WanImageToVideo', inputs: { positive: ['p', 0], negative: ['n', 0], start_image: ['i', 0] } },
+      i: { class_type: 'LoadImage', inputs: { image: 'example.png' } },
+      k: { class_type: 'KSampler', inputs: { positive: ['w', 0], negative: ['w', 1], seed: 1, steps: 20 } },
+    };
+    const auto = parseWorkflow(JSON.stringify(autoSrc));
+    const filled = fillWorkflow(auto, { prompt: 'new positive', image: 'mine.png', seed: 99 });
+    return {
+      ui: parseWorkflow(JSON.stringify({ nodes: [], links: [], version: 0.4 })),
+      junk: parseWorkflow('not json').ok,
+      list: parseWorkflow('[1,2]').ok,
+      tokenSlots: tokens.slots,
+      tokenFill: fillWorkflow(tokens, { prompt: 'hello', image: 'a.png', seed: 7 }),
+      autoSlots: auto.slots,
+      filled,
+      untouched: auto.workflow.p.inputs.text,
+    };
+  });
+  assert(unit.ui.ok === false && unit.ui.error.includes('내보내기(API)'), '화면용 워크플로 파일을 가려내지 못함');
+  assert(unit.junk === false && unit.list === false, '엉뚱한 파일을 받아들임');
+  assert(unit.tokenSlots.prompt && unit.tokenSlots.image && unit.tokenSlots.seed && !unit.tokenSlots.negative, '{{표시}} 자리를 찾지 못함: ' + JSON.stringify(unit.tokenSlots));
+  assert(unit.tokenFill[1].inputs.text === 'masterpiece, hello' && unit.tokenFill[2].inputs.image === 'a.png' && unit.tokenFill[3].inputs.seed === 7 && unit.tokenFill[3].inputs.steps === 8, '{{표시}} 바꿔 끼우기가 틀림: ' + JSON.stringify(unit.tokenFill));
+  assert(unit.autoSlots.prompt && unit.autoSlots.negative && unit.autoSlots.image && unit.autoSlots.seed, '표시 없는 파일에서 자리를 찾지 못함: ' + JSON.stringify(unit.autoSlots));
+  assert(unit.filled.p.inputs.text === 'new positive' && unit.filled.n.inputs.text === 'old negative' && unit.filled.i.inputs.image === 'mine.png' && unit.filled.k.inputs.seed === 99, '자동으로 찾은 자리에 끼우기가 틀림: ' + JSON.stringify(unit.filled));
+  assert(unit.untouched === 'old positive', '올려 둔 원본 워크플로를 바꿔 버림');
+
+  // 화면에서: 파일을 올리고 실행하면 값이 끼워진 워크플로가 내 PC로 간다
+  await page.click('#ai-mode [data-id="custom"]');
+  const flow = {
+    10: { class_type: 'LoadImage', inputs: { image: 'example.png' } },
+    11: { class_type: 'CLIPTextEncode', inputs: { text: 'placeholder', clip: ['12', 1] } },
+    12: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'dreamy-v1.safetensors' } },
+    13: { class_type: 'KSampler', inputs: { positive: ['11', 0], seed: 5, steps: 4 } },
+    14: { class_type: 'SaveVideo', inputs: { video: ['13', 0], filename_prefix: 'mine' } },
+  };
+  await page.setInputFiles('#ai-wf-file', { name: 'my-flow.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(flow)) });
+  await waitText('#ai-wf-info', /my-flow\.json · 노드 5개 · .*프롬프트 ✔ · 시작 이미지 ✔ · 시드 ✔/);
+  assert(await page.isHidden('#ai-size'), '내 워크플로에서는 크기 설정이 숨겨져야 함');
+  await page.fill('#ai-prompt', 'a dancing robot');
+  await page.fill('#ai-seed', '777');
+  const n = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitText('#ai-status', /완료!/, 30000);
+  assert(mock.state.prompts.length === n + 1, '내 워크플로를 보내지 않음');
+  const wf = lastJob();
+  assert(wf[11].inputs.text === 'a dancing robot' && wf[13].inputs.seed === 777 && wf[13].inputs.steps === 4, '내 워크플로에 값이 끼워지지 않음: ' + JSON.stringify(wf));
+  assert(wf[10].inputs.image === mock.state.uploads.at(-1).name && wf[10].inputs.image !== 'example.png', '시작 이미지를 올려서 끼우지 않음');
+  const v = await newestAsset('video');
+  assert(v.meta.model === 'custom:my-flow.json' && v.meta.engine === 'comfy', '결과 기록이 예상과 다름: ' + JSON.stringify(v.meta));
+  // 새로 고쳐도 올려 둔 워크플로가 남아 있어야 한다 (이 브라우저에 저장)
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1')));
+  assert(saved.customName === 'my-flow.json' && saved.mode === 'custom' && JSON.parse(saved.customText)[11], '올린 워크플로를 저장하지 않음');
+  // {{image}} 자리가 있는 워크플로는 시작 이미지 없이 보내지 않는다 (빈 이름을 보내면 ComfyUI가 알기 어려운 오류를 낸다)
+  await page.click('#ai-start-clear');
+  const needsImage = { 1: { class_type: 'LoadImage', inputs: { image: '{{image}}' } }, 2: { class_type: 'SaveImage', inputs: { images: ['1', 0], filename_prefix: 'mine' } } };
+  await page.setInputFiles('#ai-wf-file', { name: 'needs-image.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(needsImage)) });
+  await waitText('#ai-wf-info', /needs-image\.json · 노드 2개/);
+  const before = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitToast(/시작 이미지가 필요합니다/);
+  assert(mock.state.prompts.length === before, '시작 이미지가 없는데도 작업을 보냄');
+  await page.click('#ai-wf-clear');
+  assert((await aiText('#ai-wf-info')).includes('아직 올린 워크플로가 없습니다'), '워크플로 지우기가 안 됨');
+  await page.click('#ai-mode [data-id="wan"]');
+});
+
+await step('이미지: 「내 PC」 엔진은 ComfyUI에 있는 그림 모델로 그린다', async () => {
+  await page.click('.tabs button[data-tab=image]');
+  await page.click('#tab-image .engine-chips [data-id="comfy"]');
+  await page.waitForFunction(() => document.querySelector('#img-ckpt').options.length === 2);
+  assert(await page.isVisible('#img-ckpt'), '그림 모델 고르기가 보이지 않음');
+  await page.selectOption('#img-ckpt', 'toon-xl.safetensors');
+  await page.click('#tab-image .chips [data-id="none"]');
+  await page.click('#tab-image .chips [data-id="16:9"]');
+  await page.fill('#img-prompt', 'a red apple');
+  await page.fill('#img-seed', '31');
+  let n = await cardCount('#img-results');
+  await page.click('#img-generate');
+  await page.waitForFunction((n) => document.querySelectorAll('#img-results .card:not(.card-skeleton)').length === n + 1, n, { timeout: 30000 });
+  const wf = lastJob();
+  assert(nodeOf(wf, 'CheckpointLoaderSimple').inputs.ckpt_name === 'toon-xl.safetensors', '고른 그림 모델을 쓰지 않음');
+  const ks = nodeOf(wf, 'KSampler').inputs;
+  assert(wf[ks.positive[0]].inputs.text === 'a red apple' && ks.seed === 31, '프롬프트·시드가 예상과 다름');
+  const lat = nodeOf(wf, 'EmptyLatentImage').inputs;
+  assert(lat.width === 1280 && lat.height === 720, `요청 크기가 16:9가 아님: ${lat.width}×${lat.height}`);
+  const img = await newestAsset('image');
+  assert(img.meta.engine === 'comfy' && img.meta.prompt === 'a red apple' && img.width === 64, '갤러리 기록이 예상과 다름: ' + JSON.stringify(img.meta));
+  assert(img.corner[1] > 150, '내 PC가 돌려준 그림이 아님: ' + img.corner);
+  // ComfyUI에서 그 모델 파일이 사라졌으면(서버가 400) 무엇이 문제인지 알려 준다
+  mock.state.checkpoints = ['other.safetensors'];
+  n = await cardCount('#img-results');
+  await page.click('#img-generate');
+  await waitToast(/모델 파일을 찾지 못했습니다: toon-xl\.safetensors/);
+  await page.waitForFunction(() => !document.querySelector('#img-generate').hidden);
+  assert((await cardCount('#img-results')) === n, '실패했는데 그림이 늘어남');
+  mock.state.checkpoints = ['dreamy-v1.safetensors', 'toon-xl.safetensors'];
+  await page.click('#tab-image .engine-chips [data-id="cloud"]');
+  assert(await page.isHidden('#img-ckpt'), '다른 엔진에서는 그림 모델 고르기가 숨겨져야 함');
+});
+
+if (REAL_COMFY) {
+  await step('[내 PC] 진짜 ComfyUI에 연결해 그림 한 장을 영상으로 돌려받는다', async () => {
+    await page.click('.tabs button[data-tab=ai]');
+    await page.fill('#ai-url', REAL_COMFY);
+    await page.click('#ai-connect');
+    await waitText('#ai-conn-chip', /연결됨/, 30000);
+    console.log(`    → ${await aiText('#ai-conn-chip')} · ${await aiText('#ai-conn-status')}`);
+    await page.click('#ai-test');
+    await waitText('#ai-status', /연결 시험 성공! 내 PC가 만든 320×192 · 1\.0초 영상을 받았습니다/, 120000);
+    await page.fill('#ai-url', mock.url);
+  });
+}
+
 if (ONLINE) {
   await step('[온라인] AI 깊이 모델이 실제로 동작한다', async () => {
     await page.click('.tabs button[data-tab=scene]');
@@ -394,6 +701,7 @@ await step('실행 중 콘솔 오류가 없다', async () => {
 
 await browser.close();
 server.close();
+mock.close();
 fs.rmSync(TMP, { recursive: true, force: true });
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 통과`);

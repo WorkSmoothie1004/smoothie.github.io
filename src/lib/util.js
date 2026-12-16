@@ -98,6 +98,66 @@ export async function makeThumb(source, maxSide = 360) {
   return canvasToBlob(c, 'image/jpeg', 0.82);
 }
 
+/**
+ * 영상 Blob에서 한 장면을 캔버스로 꺼낸다. at: 'first'(첫 장면) | 'last'(마지막 장면)
+ * @returns {Promise<{canvas:HTMLCanvasElement,width:number,height:number,duration:number}>}
+ */
+export async function videoFrame(blob, at = 'first') {
+  const url = URL.createObjectURL(blob);
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'auto';
+  const once = (ev) => new Promise((resolve, reject) => {
+    v.addEventListener(ev, resolve, { once: true });
+    v.addEventListener('error', () => reject(new Error('이 브라우저가 영상을 읽지 못했습니다')), { once: true });
+  });
+  try {
+    const loaded = once('loadeddata');
+    v.src = url;
+    await loaded;
+    if (!Number.isFinite(v.duration)) {
+      // 실시간 녹화(WebM)는 길이가 안 적혀 있다. 맨 끝으로 가 보면 길이가 잡힌다.
+      const s = once('seeked');
+      v.currentTime = 1e7;
+      await s;
+    }
+    const duration = Number.isFinite(v.duration) ? v.duration : 0;
+    const target = at === 'last' ? Math.max(0, duration - 0.02) : 0;
+    if (Math.abs(v.currentTime - target) > 0.001) {
+      const s = once('seeked');
+      v.currentTime = target;
+      await s;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = v.videoWidth;
+    canvas.height = v.videoHeight;
+    if (!canvas.width || !canvas.height) throw new Error('이 브라우저가 영상을 읽지 못했습니다');
+    canvas.getContext('2d').drawImage(v, 0, 0);
+    return { canvas, width: canvas.width, height: canvas.height, duration };
+  } finally {
+    v.removeAttribute('src');
+    v.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** 이미지를 목표 크기에 꽉 차게(가운데 기준으로 잘라) 맞춘 PNG Blob */
+export async function coverResize(blob, width, height) {
+  const bmp = await createImageBitmap(blob);
+  const s = Math.max(width / bmp.width, height / bmp.height);
+  const w = bmp.width * s;
+  const h = bmp.height * s;
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, (width - w) / 2, (height - h) / 2, w, h);
+  bmp.close();
+  return canvasToBlob(c, 'image/png');
+}
+
 export function fmtTime(sec) {
   const s = Math.max(0, sec);
   const m = Math.floor(s / 60);

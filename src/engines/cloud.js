@@ -35,7 +35,7 @@ export const cloudEngine = {
       // 402/429: 익명 이용 제한(45초에 1장). 5xx: 서버 혼잡.
       if ([402, 429, 500, 502, 503, 504].includes(res.status)) {
         const wait = Math.min(60, Math.max(3, (Number(res.headers.get('retry-after')) || 8) + 1));
-        lastErr = new Error('무료 서버 이용 제한에 계속 걸립니다. 잠시 후 다시 시도하거나 「내 기기」 엔진을 사용해 주세요.');
+        lastErr = new Error('무료 서버 이용 제한에 계속 걸립니다. 잠시 후 다시 시도하거나 「브라우저 안」·「내 PC」 엔진을 사용해 주세요.');
         for (let s = Math.ceil(wait); s > 0; s--) {
           if (signal?.aborted) throw new DOMException('취소했습니다', 'AbortError');
           onStatus?.(`무료 서버 순서를 기다리는 중… ${s}초 (무료는 45초에 1장)`);
@@ -43,7 +43,7 @@ export const cloudEngine = {
         }
         continue;
       }
-      throw new Error(`무료 서버 오류 (${res.status}). 프롬프트를 바꾸거나 「내 기기」 엔진을 사용해 보세요.`);
+      throw new Error(`무료 서버 오류 (${res.status}). 프롬프트를 바꾸거나 「브라우저 안」·「내 PC」 엔진을 사용해 보세요.`);
     }
     throw lastErr || new Error('이미지를 만들지 못했습니다');
   },

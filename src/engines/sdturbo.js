@@ -43,7 +43,7 @@ function call(msg) {
 
 export const localEngine = {
   id: 'local',
-  name: '내 기기에서 직접 생성 (WebGPU)',
+  name: '브라우저 안에서 직접 생성 (WebGPU)',
   note: '서버 없이 내 컴퓨터의 GPU로 직접 그립니다. 처음 한 번 약 2.4GB 모델을 내려받으며, 데스크톱 Chrome/Edge와 그래픽 메모리 4GB 이상을 권장합니다. 512×512로 생성됩니다.',
   loaded: false,
   supported: hasWebGPU,

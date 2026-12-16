@@ -30,6 +30,7 @@
 ```bash
 npm test             # 오프라인 (외부 요청 차단, 간이 깊이)
 npm run test:online  # AI 깊이 모델을 실제로 내려받아 점검
+npm run test:comfy   # 진짜 ComfyUI(127.0.0.1:8188)까지 연결해 점검 (있을 때만)
 npm start            # http://127.0.0.1:8080
 ```
 
@@ -42,6 +43,10 @@ npm start            # http://127.0.0.1:8080
 - 이 Chromium에는 `Translator`(Chrome 내장 번역기)가 있지만 `availability()`가 끝나지 않는다. 내장 번역기 경로는 `window.Translator`에 모의 객체를 넣어 점검한다.
 - 가상 GPU에서 GPU 경로를 굳이 타게 하려면 페이지에서 `window.__smoothieForceGpu = true`를 먼저 넣는다(AI 확대만 해당). 512px 한 장에 10분 가까이 걸리니 결과 비교용으로만 쓴다.
 - `page.waitForFunction`에 async 함수를 넘기면 Promise 자체가 참으로 읽혀 바로 통과한다. 조건은 동기 함수로 쓴다.
+- 내 PC 연결(ComfyUI)은 모의 서버 `tests/mock-comfy.mjs`로 점검한다. `state.cors`(null이면 진짜 기본값처럼 403), `state.models`, `state.failWith`, `state.pollsBeforeDone`으로 상황을 바꾸고, 단계가 끝나면 원래 값으로 돌려놓는다(다음 단계가 물려받는다).
+- 진짜 ComfyUI로 볼 때는 `python main.py --cpu --enable-cors-header http://127.0.0.1:8080`으로 켜고 `npm run test:comfy`. 모델 없이도 "연결 시험" 워크플로(LoadImage → RepeatImageBatch → CreateVideo → SaveVideo)는 돈다. 그래픽 카드 없는 개발 환경에서는 Wan(모델 18GB)을 돌려 보지 못했다 — 돌려 보지 않은 것을 됐다고 쓰지 않는다.
+- 실제 사이트 주소(https)에서 내 PC로 가는 요청은 Chrome의 "로컬 네트워크 연결" 허용에 걸린다. 흉내 내려면 `page.route('https://worksmoothie1004.github.io/**')`로 로컬 파일을 대신 내주고(`.mjs`·`.js`의 MIME 형식 포함) `context.grantPermissions(['local-network-access'])`를 준다. 헤드리스는 허용 창을 띄우지 못해 허용 없이는 그냥 막힌다.
+- **페이지를 열기만 해서는 내 PC로 요청을 보내지 않는다**(공개 주소에서 허용 창이 갑자기 뜬다). 사용자가 누른 뒤이거나 이미 허용된 경우에만 보낸다 — `localAccessState()`로 확인.
 - CDN에서 받는 실행 엔진(ONNX Runtime, Transformers.js)이 필요한 기능은 오프라인 점검에서 "실패해도 앱이 멈추지 않는지"를 보고, 실제 동작은 `[온라인]` 단계로 본다.
 
 ## 구조
@@ -53,7 +58,10 @@ npm start            # http://127.0.0.1:8080
 | `src/state.js` | 프로젝트 상태(샷, 출력 설정). localStorage `smoothie:project:v1` |
 | `src/lib/` | DOM 도우미, IndexedDB(`smoothie-studio`), 에셋 관리 |
 | `src/engines/cloud.js` | 무료 서버 이미지 엔진 (Pollinations, 402/429면 `Retry-After`만큼 대기) |
-| `src/engines/sdturbo*.js` | 내 PC 이미지 엔진 (ONNX Runtime Web + WebGPU, 워커) |
+| `src/engines/sdturbo*.js` | 브라우저 안 이미지 엔진 (ONNX Runtime Web + WebGPU, 워커) |
+| `src/engines/comfy.js` | 내 PC의 ComfyUI 연결: 주소·설정 저장(localStorage `smoothie:comfy:v1`), 연결 확인과 원인 가리기, 그림 올리기, 작업 보내기·진행·취소·결과 받기 |
+| `src/engines/comfy-workflows.js` | ComfyUI에 보낼 작업 구성(API 형식): Wan 2.2 5B 그림→영상, 글→그림, 연결 시험, 내 워크플로 읽기·자리 바꿔 끼우기 |
+| `src/engines/comfy-image.js` | 이미지 탭의 「내 PC (ComfyUI)」 엔진 |
 | `src/engines/depth*.js` | 깊이 추정 (Depth Anything V2 Small, 워커) + 간이 깊이 + 다듬기 |
 | `src/engines/translate*.js` | 한국어 프롬프트 → 영어 (Chrome 내장 번역기 → opus-mt-ko-en 워커 → 원문 순서로 시도). 낱말 사전(`GLOSSARY`) 포함 |
 | `src/engines/upscale*.js` | AI 확대 (Real-ESRGAN, ONNX Runtime Web 워커). 조각으로 나눠 처리 |
@@ -66,7 +74,8 @@ npm start            # http://127.0.0.1:8080
 | `src/video/timeline.js` | 샷 배치, 전환, 시간 → 프레임 |
 | `src/video/exporter.js` | WebCodecs로 프레임 단위 인코딩 (MP4/WebM), 안 되면 실시간 녹화 |
 | `src/video/sources.js` | 이미지·깊이 불러오기와 캐시 |
-| `src/ui/` | 탭별 화면, 공용 미리보기(`stage.js`) |
+| `src/ui/` | 탭별 화면, 공용 미리보기(`stage.js`). `ai-tab.js`가 AI 영상(내 PC 연결) 탭 |
+| `tests/mock-comfy.mjs`, `tests/fixtures/` | 점검용 모의 ComfyUI 서버와, 진짜 ComfyUI가 만든 3KB 영상(앞 절반 파랑·뒤 절반 주황) |
 
 ## 새 기능을 붙일 때
 
@@ -74,6 +83,7 @@ npm start            # http://127.0.0.1:8080
 - **시각 효과**: `fx.js`의 `FX_DEFAULTS`에 키를 더하고, `glsl.js`의 `POST_FS`에 `u` + 첫 글자 대문자 이름의 유니폼을 만든 뒤 `FX_PRESETS`에 추가한다.
 - **전환**: `timeline.js`의 `TRANSITIONS`와 `POST_FS`의 `uTrans` 분기.
 - **이미지 엔진**: `generate({ prompt, width, height, seed, signal, onStatus })`가 Blob을 돌려주는 객체를 만들어 `image-tab.js`의 엔진 선택에 연결한다.
+- **내 PC(ComfyUI) 작업 프리셋**: `comfy-workflows.js`에 API 형식 그래프를 돌려주는 함수를 더하고, 필요한 노드·모델 파일을 `connectComfy()`의 `object_info` 목록과 `findWanModels()` 같은 확인 함수로 먼저 검사한다. 노드 이름과 입력 이름은 짐작하지 말고 ComfyUI 소스나 `/object_info` 응답으로 확인한다(선택 목록은 `[[값…], {…}]`과 `["COMBO", {options}]` 두 모양이 있다). ComfyUI(GPL-3.0)의 코드는 이 저장소에 넣지 않는다.
 - 무거운 모델은 워커에서 돌리고, 내려받은 파일은 Cache Storage에 넣어 다시 받지 않게 한다.
 - 모델이 몇 MB 수준으로 작고 라이선스가 허락하면 `vendor/models/`에 함께 싣는다(외부 저장소가 사라져도 동작). 출처·해시·변환 방법을 `tools/`에 남긴다. 내려받은 가중치(pickle)는 torch로 바로 열지 말고 제한된 unpickler로 읽는다.
 - GPU를 쓸 때는 `pickGpuAdapter()`로 고른다. `'gpu' in navigator`만 보면 소프트웨어 GPU를 진짜로 착각한다.

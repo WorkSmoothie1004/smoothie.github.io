@@ -14,7 +14,7 @@ export function assetCard(asset) {
   const isVideo = asset.kind === 'video';
   const m = asset.meta || {};
   const title = isVideo
-    ? `영상 · ${m.width || '?'}×${m.height || '?'} · ${(m.duration || 0).toFixed(1)}초`
+    ? `${m.engine === 'comfy' ? 'AI 영상' : '영상'} · ${m.width || '?'}×${m.height || '?'} · ${(m.duration || 0).toFixed(1)}초${m.engine === 'comfy' && m.prompt ? ` · ${m.prompt}` : ''}`
     : (m.prompt || (m.source === 'upload' ? '업로드한 이미지' : m.source === 'snapshot' ? '영상에서 저장한 프레임' : '이미지')) + (m.upscaled ? ` · AI ${m.upscaled}배 확대` : '');
   const img = el('img', { src: thumbUrl(asset), alt: title, loading: 'lazy' });
   const ext = isVideo ? m.ext || 'mp4' : (asset.blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
@@ -29,6 +29,7 @@ export function assetCard(asset) {
       !isVideo && el('button', { class: 'btn btn-small btn-accent', onclick: () => sendToVideo(asset.id) }, '🎬 영상 만들기'),
       !isVideo && upscaleFactors(asset.width, asset.height).length > 0 &&
         el('button', { class: 'btn btn-small', dataset: { act: 'upscale' }, title: 'AI로 2배 크고 선명하게', 'aria-label': 'AI 확대', onclick: () => openLightbox(asset, { upscale: 2 }) }, '🔍'),
+      isVideo && el('button', { class: 'btn btn-small btn-accent', dataset: { act: 'continue' }, title: '이 영상의 마지막 장면을 시작 이미지로 삼아 AI 영상을 이어 만듭니다', onclick: () => bus.emit('ai:continue', asset.id) }, '⏭ 이어 만들기'),
       el('button', { class: 'btn btn-small', title: '내려받기', 'aria-label': '내려받기', onclick: () => downloadBlob(asset.blob, `smoothie-${asset.id}.${ext}`) }, '⬇'),
       el('button', {
         class: 'btn btn-small', title: '삭제', 'aria-label': '삭제',
@@ -59,7 +60,7 @@ export function openLightbox(asset, opts = {}) {
     !isVideo && asset.width ? `${asset.width}×${asset.height}` : null,
     m.upscaled ? `AI ${m.upscaled}배 확대` : null,
     m.seed != null ? `시드 ${m.seed}` : null,
-    m.engine === 'local' ? '내 기기 생성' : m.engine === 'cloud' ? '무료 클라우드' : null,
+    m.engine === 'local' ? '브라우저 안에서 생성' : m.engine === 'cloud' ? '무료 클라우드' : m.engine === 'comfy' ? '내 PC (ComfyUI)' : null,
   ].filter(Boolean).join(' · ');
 
   const status = el('p', { class: 'status-line', 'aria-live': 'polite' });
@@ -103,6 +104,8 @@ export function openLightbox(asset, opts = {}) {
     'div',
     { class: 'lightbox-tools' },
     !isVideo && el('button', { class: 'btn btn-small btn-accent', onclick: () => { close(); sendToVideo(asset.id); } }, '🎬 영상 만들기'),
+    !isVideo && el('button', { class: 'btn btn-small', dataset: { act: 'ai' }, title: '이 그림을 시작 이미지로 삼아 내 PC에서 AI 영상을 만듭니다', onclick: () => { close(); bus.emit('ai:start', asset.id); } }, '🧠 AI 영상'),
+    isVideo && el('button', { class: 'btn btn-small btn-accent', title: '마지막 장면에서 이어 만들기', onclick: () => { close(); bus.emit('ai:continue', asset.id); } }, '⏭ 이어 만들기'),
     upBtns,
     cancelBtn,
     el('button', { class: 'btn btn-small lightbox-close', onclick: close }, '닫기')

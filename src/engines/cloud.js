@@ -9,7 +9,7 @@ const MAX_WAIT_MS = 4 * 60 * 1000; // 한 장당 최대 대기
 export const cloudEngine = {
   id: 'cloud',
   name: '무료 클라우드',
-  note: '설치·다운로드 없이 바로 사용. 프롬프트가 외부 무료 서버(Pollinations)로 전송되며, 무료 이용은 45초에 1장으로 제한됩니다.',
+  note: '설치·다운로드 없이 바로 사용. 프롬프트가 외부 무료 서버(Pollinations)로 전송되며, 무료 이용은 45초에 1장으로 제한되고 그림 오른쪽 아래에 서버 로고가 들어갑니다.',
 
   /**
    * @param {{prompt:string,width:number,height:number,seed:number,signal?:AbortSignal,onStatus?:(s:string)=>void}} o

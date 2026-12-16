@@ -86,6 +86,9 @@ const probeFrames = (file) => {
 };
 
 let imgA, imgB, presets, fxList;
+const poll = { calls: 0, requested: '' }; // 모의 무료 이미지 서버가 받은 요청
+const sentPrompt = () => decodeURIComponent(new URL(poll.requested).pathname).replace(/^\/prompt\//, '');
+const cardCount = (sel) => page.locator(`${sel} .card:not(.card-skeleton)`).count();
 
 await step('앱이 오류 없이 열린다', async () => {
   await page.goto(url, { waitUntil: 'load' });
@@ -226,11 +229,10 @@ await step('이미지 생성: 무료 서버가 제한을 걸어도 기다렸다�
     const buf = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
     return Array.from(buf);
   }));
-  let calls = 0;
-  let requested = '';
   await page.route('https://image.pollinations.ai/**', (route) => {
-    calls++;
-    requested = route.request().url();
+    poll.calls++;
+    poll.requested = route.request().url();
+    const calls = poll.calls;
     const cors = { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'Retry-After' };
     if (calls === 1) return route.fulfill({ status: 402, headers: { ...cors, 'retry-after': '1', 'content-type': 'application/json' }, body: '{"error":{"code":"FREE_LIMIT"}}' });
     return route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'image/png' }, body: png });
@@ -242,10 +244,72 @@ await step('이미지 생성: 무료 서버가 제한을 걸어도 기다렸다�
   await page.click('#tab-image .engine-chips [data-id="cloud"]');
   await page.click('#img-generate');
   await page.waitForFunction((n) => document.querySelectorAll('#img-results .card:not(.card-skeleton)').length === n + 1, before, { timeout: 30000 });
-  assert(calls === 2, `재시도 횟수가 예상과 다름: ${calls}`);
-  const u = new URL(requested);
+  assert(poll.calls === 2, `재시도 횟수가 예상과 다름: ${poll.calls}`);
+  const u = new URL(poll.requested);
   assert(decodeURIComponent(u.pathname).includes('a quiet lake at dawn, anime style'), '프롬프트에 스타일이 붙지 않음');
   assert(u.searchParams.get('width') === '1280' && u.searchParams.get('height') === '720', '요청 크기가 16:9가 아님');
+});
+
+await step('한국어 프롬프트는 영어로 옮겨서 보낸다 (모의 번역기·모의 서버)', async () => {
+  // 낱말 나누기·사전 규칙
+  const unit = await page.evaluate(async () => {
+    const t = await import('./src/engines/translate.js');
+    return {
+      split: t.splitPrompt('귀여운 강아지 3마리 cinematic lighting, 수채화'),
+      direct: [t.directTerm('수채화'), t.directTerm('지브리 스타일'), t.directTerm('귀여운 강아지')],
+      gloss: t.applyGlossary('벚꽃이 흩날리는 한옥 마을', 'A village of cherry blossoms'),
+      ko: [t.hasKorean('a red apple'), t.hasKorean('빨간 apple')],
+    };
+  });
+  assert(JSON.stringify(unit.split) === JSON.stringify([[{ text: '귀여운 강아지 3마리', ko: true }, { text: 'cinematic lighting', ko: false }], [{ text: '수채화', ko: true }]]), '프롬프트 나누기가 예상과 다름: ' + JSON.stringify(unit.split));
+  assert(unit.direct[0] === 'watercolor painting' && unit.direct[1] === 'Studio Ghibli style' && unit.direct[2] === null, '사전 바로 옮기기가 예상과 다름: ' + unit.direct.join(' | '));
+  assert(unit.gloss === 'A village of cherry blossoms, hanok traditional Korean house', '빠진 핵심어를 덧붙이지 않음: ' + unit.gloss);
+  assert(unit.ko[0] === false && unit.ko[1] === true, '한국어 감지가 틀림');
+
+  // 브라우저 내장 번역기(Chrome Translator)와 같은 모양의 모의 객체를 넣어 전체 흐름을 본다
+  await page.evaluate(() => {
+    window.Translator = { availability: async () => 'available', create: async () => ({ translate: async (text) => (window.__lastTranslated = text, 'A small boat on the sea at sunset') }) };
+  });
+  await page.click('.tabs button[data-tab=image]');
+  await page.click('#tab-image .chips [data-id="none"]');
+  let n = await cardCount('#img-results');
+  await page.fill('#img-prompt', '노을 지는 바다 위의 작은 배, 수채화');
+  await page.click('#img-generate');
+  await page.waitForFunction((n) => document.querySelectorAll('#img-results .card:not(.card-skeleton)').length === n + 1, n, { timeout: 30000 });
+  assert(sentPrompt() === 'A small boat on the sea at sunset, watercolor painting', '서버로 보낸 프롬프트가 예상과 다름: ' + sentPrompt());
+  assert((await page.textContent('#img-translated')).includes('영어로 옮김: A small boat on the sea at sunset, watercolor painting'), '번역 결과를 화면에 보여 주지 않음');
+  const meta = await page.evaluate(async () => (await (await import('./src/lib/assets.js')).listAssets()).find((a) => a.meta?.promptEn)?.meta);
+  assert(meta?.prompt === '노을 지는 바다 위의 작은 배, 수채화' && meta.promptEn === 'A small boat on the sea at sunset, watercolor painting', '갤러리에 원문과 영어가 함께 남지 않음');
+
+  // 자동 번역을 끄면 쓴 그대로 보낸다
+  await page.uncheck('#img-translate');
+  n = await cardCount('#img-results');
+  await page.fill('#img-prompt', '달빛 아래 고양이');
+  await page.click('#img-generate');
+  await page.waitForFunction((n) => document.querySelectorAll('#img-results .card:not(.card-skeleton)').length === n + 1, n, { timeout: 30000 });
+  assert(sentPrompt() === '달빛 아래 고양이', '번역을 껐는데도 프롬프트가 바뀜: ' + sentPrompt());
+  assert(await page.isHidden('#img-translated'), '번역을 껐는데 번역 결과가 보임');
+  await page.check('#img-translate');
+});
+
+await step('AI 확대: 배율 규칙이 맞고, 엔진을 못 불러와도 앱이 멈추지 않는다', async () => {
+  const f = await page.evaluate(async () => {
+    const { upscaleFactors } = await import('./src/engines/upscale.js');
+    return [upscaleFactors(512, 512), upscaleFactors(1280, 720), upscaleFactors(2048, 1024), upscaleFactors(3000, 2000)];
+  });
+  assert(JSON.stringify(f) === '[[2,4],[2],[2],[]]', '확대 배율 규칙이 예상과 다름: ' + JSON.stringify(f));
+  const model = await page.evaluate(async () => { const r = await fetch('./vendor/models/realesr-general-x4v3.onnx'); return { ok: r.ok, size: (await r.arrayBuffer()).byteLength }; });
+  assert(model.ok && model.size > 4e6, '확대 모델 파일이 사이트에 없음');
+  if (ONLINE) return; // 실제 확대는 아래 [온라인] 단계에서 본다
+  // 오프라인에서는 실행 엔진(CDN)을 못 받는다 → 오류를 알리고 버튼이 다시 살아나야 한다
+  await page.click('.tabs button[data-tab=gallery]');
+  const n = await cardCount('#gallery-grid');
+  await page.locator(`#gallery-grid .card[data-id="${imgA}"] [data-act="upscale"]`).click();
+  await page.waitForSelector('.lightbox [data-upscale="2"]');
+  await page.waitForFunction(() => [...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('AI 확대에 실패')), null, { timeout: 30000 });
+  assert(await page.isEnabled('.lightbox [data-upscale="2"]'), '실패한 뒤 확대 버튼이 다시 켜지지 않음');
+  await page.click('.lightbox .lightbox-close');
+  assert((await cardCount('#gallery-grid')) === n, '실패했는데 갤러리 항목 수가 바뀜');
 });
 
 await step('텍스트→영상: 프롬프트로 장면을 그려 바로 샷으로 쓴다 (모의 서버)', async () => {
@@ -263,6 +327,64 @@ if (ONLINE) {
   await step('[온라인] AI 깊이 모델이 실제로 동작한다', async () => {
     await page.click('.tabs button[data-tab=scene]');
     await page.waitForFunction(() => /AI 깊이 적용됨/.test(document.querySelector('.stage .chip')?.textContent || ''), null, { timeout: 180000 });
+  });
+
+  await step('[온라인] 번역 모델이 실제로 한국어를 영어로 옮긴다', async () => {
+    const r = await page.evaluate(async () => {
+      window.Translator = undefined; // 내장 번역기 없이, 브라우저에서 도는 번역 모델만으로
+      const { translatePrompt } = await import('./src/engines/translate.js');
+      return translatePrompt('우주복을 입은 고양이가 달 위에 서 있다, 수채화, cinematic lighting');
+    });
+    console.log(`    → ${r.via}: ${r.text}`);
+    assert(r.via === 'model', `번역 모델을 쓰지 않음 (${r.via})`);
+    assert(/cat/i.test(r.text) && /moon/i.test(r.text), '번역에 핵심 낱말(cat, moon)이 없음: ' + r.text);
+    assert(r.text.includes('watercolor painting') && r.text.includes('cinematic lighting'), '사전 낱말·영어 부분이 그대로 남지 않음: ' + r.text);
+    assert(!/[\u3131-\u318E\uAC00-\uD7A3]/.test(r.text), '번역 결과에 한국어가 남아 있음: ' + r.text);
+  });
+
+  await step('[온라인] AI 확대가 실제로 이미지를 2배로 키운다', async () => {
+    // 조각 두 개로 나뉘는 크기(400×240)의 그림을 만들어 화면의 버튼으로 확대한다
+    const src = await page.evaluate(async () => {
+      const c = new OffscreenCanvas(400, 240);
+      const x = c.getContext('2d');
+      const g = x.createLinearGradient(0, 0, 400, 240);
+      g.addColorStop(0, '#203a6a'); g.addColorStop(1, '#e8a04a');
+      x.fillStyle = g; x.fillRect(0, 0, 400, 240);
+      x.fillStyle = '#fff'; x.font = 'bold 44px sans-serif'; x.fillText('Smoothie', 90, 130);
+      x.strokeStyle = '#111'; x.lineWidth = 3; for (let i = 0; i < 12; i++) { x.beginPath(); x.moveTo(20 + i * 32, 170); x.lineTo(40 + i * 32, 220); x.stroke(); }
+      const { addImageAsset } = await import('./src/lib/assets.js');
+      return (await addImageAsset(await c.convertToBlob({ type: 'image/png' }), { source: 'upload', name: 'upscale-test' })).id;
+    });
+    await page.click('.tabs button[data-tab=gallery]');
+    await page.locator(`#gallery-grid .card[data-id="${src}"] [data-act="upscale"]`).click();
+    // 끝나면 크게 보기 창이 새로 만든 이미지로 바뀐다
+    await page.waitForFunction(() => /AI 2배 확대/.test(document.querySelector('.lightbox-info')?.textContent || ''), null, { timeout: 240000 });
+    const r = await page.evaluate(async (src) => {
+      const { listAssets, getAsset } = await import('./src/lib/assets.js');
+      const up = (await listAssets()).find((a) => a.meta?.upscaledFrom === src);
+      const orig = await getAsset(src);
+      const px = async (blob, w, h, smooth) => {
+        const c = new OffscreenCanvas(w, h); const x = c.getContext('2d', { willReadFrequently: true });
+        x.imageSmoothingEnabled = true; x.imageSmoothingQuality = smooth;
+        x.drawImage(await createImageBitmap(blob), 0, 0, w, h);
+        return x.getImageData(0, 0, w, h).data;
+      };
+      // ① 다시 원래 크기로 줄이면 원본과 거의 같아야 한다 (엉뚱한 그림이 아님)
+      const a = await px(orig.blob, 400, 240, 'high'); const b = await px(up.blob, 400, 240, 'high');
+      let d = 0; for (let i = 0; i < a.length; i += 4) d += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+      // ② 그냥 늘린 것보다 윤곽이 또렷해야 한다 (이웃 픽셀 차이의 합으로 비교)
+      const edge = (p, w, h) => { let s = 0; for (let y = 0; y < h; y++) for (let x = 1; x < w; x++) { const i = (y * w + x) * 4; s += Math.abs(p[i + 1] - p[i - 3]); } return s / (w * h); };
+      const plain = await px(orig.blob, 800, 480, 'high'); const ai = await px(up.blob, 800, 480, 'high');
+      // ③ 조각 경계(x=400)에 이음매가 없어야 한다
+      const colDiff = (p, x) => { let s = 0; for (let y = 0; y < 480; y++) { const i = (y * 800 + x) * 4; s += Math.abs(p[i] - p[i - 4]) + Math.abs(p[i + 1] - p[i - 3]) + Math.abs(p[i + 2] - p[i - 2]); } return s / 480; };
+      return { w: up.width, h: up.height, upscaled: up.meta.upscaled, type: up.blob.type, diff: d / (400 * 240 * 3), edgePlain: edge(plain, 800, 480), edgeAi: edge(ai, 800, 480), seam: colDiff(ai, 400), near: (colDiff(ai, 398) + colDiff(ai, 402)) / 2 };
+    }, src);
+    console.log(`    → ${r.w}×${r.h} ${r.type} · 원본과 차이 ${r.diff.toFixed(2)} · 또렷함 ${r.edgePlain.toFixed(2)} → ${r.edgeAi.toFixed(2)} · 경계 ${r.seam.toFixed(2)} (주변 ${r.near.toFixed(2)})`);
+    assert(r.w === 800 && r.h === 480 && r.upscaled === 2, `결과 크기가 2배가 아님: ${r.w}×${r.h}`);
+    assert(r.diff < 6, `확대한 그림이 원본과 다름 (차이 ${r.diff.toFixed(2)})`);
+    assert(r.edgeAi > r.edgePlain * 1.05, `그냥 늘린 것보다 또렷하지 않음 (${r.edgePlain.toFixed(2)} → ${r.edgeAi.toFixed(2)})`);
+    assert(r.seam < r.near + 6, `조각 경계에 이음매가 보임 (${r.seam.toFixed(2)} vs ${r.near.toFixed(2)})`);
+    await page.click('.lightbox .lightbox-close');
   });
 }
 

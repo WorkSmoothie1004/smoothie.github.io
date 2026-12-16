@@ -20,6 +20,7 @@ export const state = {
   editingId: null, // 씬빌더의 샷을 편집 중이면 그 id
   shots: [],
   engine: 'cloud',
+  translate: true, // 한국어 프롬프트를 영어로 자동 번역
 };
 
 export function loadState() {
@@ -30,6 +31,7 @@ export function loadState() {
     if (saved.draft) state.draft = { ...newShot(), ...saved.draft };
     if (Array.isArray(saved.shots)) state.shots = saved.shots.map((s) => ({ ...newShot(), ...s }));
     if (saved.engine) state.engine = saved.engine;
+    if (typeof saved.translate === 'boolean') state.translate = saved.translate;
   } catch (e) {
     console.warn('저장된 프로젝트를 불러오지 못했습니다', e);
   }
@@ -40,7 +42,7 @@ export function saveState() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     try {
-      localStorage.setItem(KEY, JSON.stringify({ output: state.output, draft: state.draft, shots: state.shots, engine: state.engine }));
+      localStorage.setItem(KEY, JSON.stringify({ output: state.output, draft: state.draft, shots: state.shots, engine: state.engine, translate: state.translate }));
     } catch {
       /* 저장 공간 부족 등은 무시 */
     }

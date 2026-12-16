@@ -3,6 +3,7 @@ import { el, bus, toast, randomSeed } from '../lib/util.js';
 import { listAssets, addImageAsset } from '../lib/assets.js';
 import { cloudEngine } from '../engines/cloud.js';
 import { localEngine } from '../engines/sdturbo.js';
+import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { state, saveState } from '../state.js';
 import { assetCard } from './cards.js';
 
@@ -33,14 +34,29 @@ const ENGINES = { cloud: cloudEngine, local: localEngine };
 
 /**
  * 프롬프트로 이미지 한 장을 만들어 갤러리에 저장한다. (영상 탭의 '텍스트→영상'에서도 사용)
+ * 한국어 프롬프트는 영어로 옮겨서 엔진에 보낸다. 갤러리에는 원문(prompt)과 영어(promptEn)를 함께 남긴다.
  */
-export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9', seed = randomSeed(), signal, onStatus }) {
+export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9', seed = randomSeed(), signal, onStatus, onTranslated }) {
   const style = STYLES.find((s) => s.id === styleId) || STYLES[0];
   const engine = ENGINES[state.engine] || cloudEngine;
   const size = engine.id === 'local' ? { width: 512, height: 512 } : IMAGE_SIZES.find((s) => s.id === sizeId) || IMAGE_SIZES[0];
-  const fullPrompt = style.suffix ? `${prompt}, ${style.suffix}` : prompt;
+  let promptEn = prompt;
+  if (state.translate && hasKorean(prompt)) {
+    const tr = await translatePrompt(prompt, { signal, onStatus });
+    promptEn = tr.text;
+    onTranslated?.(tr);
+  }
+  const fullPrompt = style.suffix ? `${promptEn}, ${style.suffix}` : promptEn;
   const blob = await engine.generate({ prompt: fullPrompt, width: size.width, height: size.height, seed, signal, onStatus });
-  return addImageAsset(blob, { prompt, style: style.id, seed, engine: engine.id, source: 'generated' });
+  const meta = { prompt, style: style.id, seed, engine: engine.id, source: 'generated' };
+  if (promptEn !== prompt) meta.promptEn = promptEn;
+  return addImageAsset(blob, meta);
+}
+
+/** 번역 결과를 한 줄로 보여 주는 문구 */
+export function translationNote(tr) {
+  if (tr.via === 'failed') return '⚠ 번역기를 불러오지 못해 한국어 그대로 보냈습니다. 영어로 쓰면 더 잘 그려집니다.';
+  return `영어로 옮김: ${tr.text}`;
 }
 
 export function initImageTab(root) {
@@ -48,8 +64,10 @@ export function initImageTab(root) {
 
   const prompt = el('textarea', {
     id: 'img-prompt', rows: 4, maxLength: 800,
-    placeholder: '예) a lone astronaut standing on a red desert planet at sunset, giant ringed planet in the sky',
+    placeholder: '예) 노을 지는 붉은 사막 행성에 서 있는 우주비행사, 하늘에는 고리가 있는 거대한 행성',
   });
+  const translated = el('p', { class: 'hint translated', id: 'img-translated', hidden: true });
+  const trToggle = el('input', { type: 'checkbox', id: 'img-translate', checked: state.translate, onchange: () => { state.translate = trToggle.checked; saveState(); } });
   const seed = el('input', { type: 'number', id: 'img-seed', min: 0, max: 2147483647, value: randomSeed(), 'aria-label': '시드' });
   const status = el('p', { class: 'status-line', 'aria-live': 'polite' });
   const goBtn = el('button', { class: 'btn btn-primary btn-wide', id: 'img-generate', onclick: run }, '✨ 이미지 생성');
@@ -99,7 +117,9 @@ export function initImageTab(root) {
       el('h2', {}, '이미지 스튜디오'),
       el('label', { class: 'field-label', for: 'img-prompt' }, '프롬프트'),
       prompt,
-      el('p', { class: 'hint' }, '영어로 쓰면 가장 잘 그려집니다. 장면·피사체·분위기·빛을 구체적으로 적어 보세요.'),
+      el('label', { class: 'check check-tight', for: 'img-translate' }, trToggle, '한국어를 영어로 자동 번역'),
+      translated,
+      el('p', { class: 'hint' }, '한국어로 써도 됩니다. 장면·피사체·분위기·빛을 구체적으로 적어 보세요.'),
       el('div', { class: 'field-label' }, '스타일'),
       chipRow(STYLES, () => ui.style, (v) => (ui.style = v)),
       el('div', { class: 'field-label' }, '화면비'),
@@ -148,6 +168,7 @@ export function initImageTab(root) {
     cancelBtn.hidden = false;
     const base = Number(seed.value) || randomSeed();
     let made = 0;
+    translated.hidden = true;
     try {
       for (let i = 0; i < ui.count; i++) {
         const ph = el('article', { class: 'card card-skeleton' }, el('div', { class: 'card-media' }, el('span', { class: 'spinner' })), el('div', { class: 'card-body' }, el('p', { class: 'card-title' }, `${i + 1}/${ui.count} 생성 중…`)));
@@ -157,6 +178,11 @@ export function initImageTab(root) {
           await generateImage({
             prompt: text, styleId: ui.style, sizeId: ui.size, seed: base + i, signal: ui.ctrl.signal,
             onStatus: (s) => (status.textContent = ui.count > 1 ? `[${i + 1}/${ui.count}] ${s}` : s),
+            onTranslated: (tr) => {
+              translated.textContent = translationNote(tr);
+              translated.classList.toggle('warn', tr.via === 'failed');
+              translated.hidden = false;
+            },
           });
           made++;
         } finally {

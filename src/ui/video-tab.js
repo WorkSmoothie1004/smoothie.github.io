@@ -7,7 +7,7 @@ import { state, touchDraft, touchShots, touchOutput, ASPECTS, RESOLUTIONS, FPS_O
 import { thumbUrlById } from '../lib/assets.js';
 import { pickImage } from './cards.js';
 import { stage } from './stage.js';
-import { generateImage } from './image-tab.js';
+import { generateImage, translationNote } from './image-tab.js';
 
 const TEXT_SIZE_FOR_ASPECT = { '16:9': '16:9', '9:16': '9:16', '1:1': '1:1', '4:5': '3:4', '21:9': '16:9' };
 
@@ -71,10 +71,11 @@ export function initVideoTab(root) {
   const slots = el('div', { class: 'slots' }, slotA, arrow, slotB);
 
   // ── 텍스트 → 영상
-  const tPrompt = el('textarea', { rows: 3, id: 'vid-prompt', placeholder: '예) misty mountain valley at sunrise, a small cabin with warm light', maxLength: 800 });
+  const tPrompt = el('textarea', { rows: 3, id: 'vid-prompt', placeholder: '예) 해 뜰 무렵 안개 낀 산골짜기, 따뜻한 불빛이 새어 나오는 작은 오두막', maxLength: 800 });
   const tStatus = el('p', { class: 'status-line', 'aria-live': 'polite' });
+  const tTranslated = el('p', { class: 'hint translated', id: 'vid-translated', hidden: true });
   const tBtn = el('button', { class: 'btn btn-primary btn-wide', id: 'vid-text-go', onclick: runText }, '✨ 장면 그리고 영상 만들기');
-  const textBox = el('div', { class: 'text-box' }, el('label', { class: 'field-label', for: 'vid-prompt' }, '장면 프롬프트'), tPrompt, tBtn, tStatus);
+  const textBox = el('div', { class: 'text-box' }, el('label', { class: 'field-label', for: 'vid-prompt' }, '장면 프롬프트'), tPrompt, tBtn, tStatus, tTranslated);
 
   async function runText() {
     const text = tPrompt.value.trim();
@@ -82,10 +83,16 @@ export function initVideoTab(root) {
     if (ui.busy) return;
     ui.busy = true;
     tBtn.disabled = true;
+    tTranslated.hidden = true;
     try {
       const asset = await generateImage({
         prompt: text, styleId: 'cinematic', sizeId: TEXT_SIZE_FOR_ASPECT[state.output.aspect] || '16:9',
         onStatus: (s) => (tStatus.textContent = s),
+        onTranslated: (tr) => {
+          tTranslated.textContent = translationNote(tr);
+          tTranslated.classList.toggle('warn', tr.via === 'failed');
+          tTranslated.hidden = false;
+        },
       });
       d().srcA = asset.id;
       touchDraft();
@@ -223,7 +230,7 @@ export function initVideoTab(root) {
       { class: 'content' },
       stageHost,
       el('div', { class: 'action-bar' }, outputControls(), el('div', { class: 'row actions' }, resetBtn, snapBtn, addBtn, exportBtn)),
-      el('p', { class: 'hint center' }, '모든 영상은 내 브라우저 안에서 직접 렌더링됩니다 — 서버·결제·워터마크 없음')
+      el('p', { class: 'hint center' }, '모든 영상은 내 브라우저 안에서 직접 렌더링됩니다 — 영상을 서버로 보내지 않고, 결제도 없습니다')
     )
   );
 

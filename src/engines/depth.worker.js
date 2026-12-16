@@ -1,6 +1,8 @@
 // 깊이 추정 워커: Depth Anything V2 Small 을 브라우저 안에서 실행한다 (WebGPU 우선, 안 되면 WASM).
 // 서버로 이미지를 보내지 않으며, 모델은 처음 한 번만 내려받아 브라우저 캐시에 저장된다.
 
+import { pickGpuAdapter } from './gpu.js';
+
 const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
 const MODEL_ID = 'onnx-community/depth-anything-v2-small';
 
@@ -28,14 +30,12 @@ async function load(forceWasm = false) {
     tf = await import(TRANSFORMERS_URL);
     tf.env.allowLocalModels = false;
   }
-  if (!forceWasm && 'gpu' in navigator) {
+  const adapter = forceWasm ? null : await pickGpuAdapter();
+  if (adapter) {
     try {
-      const adapter = await navigator.gpu.requestAdapter();
-      if (adapter) {
-        pipe = await createPipe('webgpu', adapter.features.has('shader-f16') ? 'fp16' : 'fp32');
-        backend = 'webgpu';
-        return;
-      }
+      pipe = await createPipe('webgpu', adapter.features.has('shader-f16') ? 'fp16' : 'fp32');
+      backend = 'webgpu';
+      return;
     } catch (e) {
       console.warn('[depth] WebGPU 초기화 실패, WASM으로 전환', e);
     }

@@ -12,6 +12,7 @@
 6. **기능을 추가하면 점검도 추가한다.** `tests/smoke.mjs`에 단계 하나를 더한다.
 7. **확인하지 못한 것은 확인했다고 쓰지 않는다.** README의 "알아 둘 점"과 ROADMAP의 "알려진 문제"에 그대로 적는다.
 8. 비밀 값(키, 토큰)은 어떤 파일에도 넣지 않는다.
+9. **외부 무료 서비스가 붙인 로고·워터마크를 지우는 기능은 만들지 않는다.** 무료 이용 조건이다. 로고 없는 결과는 내 PC 엔진 쪽을 키워서 해결한다.
 
 ## 매일 업데이트 순서
 
@@ -38,6 +39,10 @@ npm start            # http://127.0.0.1:8080
 - 외부 요청은 `proxy: { server: process.env.HTTPS_PROXY, bypass: '127.0.0.1,localhost' }`로 보낸다.
 - 무료 이미지 서버는 개발 환경에서 거의 항상 제한(402)에 걸린다. 점검은 모의 응답(`page.route`)으로 한다.
 - 브라우저 안에서는 `window.__smoothie`로 `stage`, `state`, `bus`, `VERSION`을 볼 수 있다.
+- 이 Chromium에는 `Translator`(Chrome 내장 번역기)가 있지만 `availability()`가 끝나지 않는다. 내장 번역기 경로는 `window.Translator`에 모의 객체를 넣어 점검한다.
+- 가상 GPU에서 GPU 경로를 굳이 타게 하려면 페이지에서 `window.__smoothieForceGpu = true`를 먼저 넣는다(AI 확대만 해당). 512px 한 장에 10분 가까이 걸리니 결과 비교용으로만 쓴다.
+- `page.waitForFunction`에 async 함수를 넘기면 Promise 자체가 참으로 읽혀 바로 통과한다. 조건은 동기 함수로 쓴다.
+- CDN에서 받는 실행 엔진(ONNX Runtime, Transformers.js)이 필요한 기능은 오프라인 점검에서 "실패해도 앱이 멈추지 않는지"를 보고, 실제 동작은 `[온라인]` 단계로 본다.
 
 ## 구조
 
@@ -50,6 +55,10 @@ npm start            # http://127.0.0.1:8080
 | `src/engines/cloud.js` | 무료 서버 이미지 엔진 (Pollinations, 402/429면 `Retry-After`만큼 대기) |
 | `src/engines/sdturbo*.js` | 내 PC 이미지 엔진 (ONNX Runtime Web + WebGPU, 워커) |
 | `src/engines/depth*.js` | 깊이 추정 (Depth Anything V2 Small, 워커) + 간이 깊이 + 다듬기 |
+| `src/engines/translate*.js` | 한국어 프롬프트 → 영어 (Chrome 내장 번역기 → opus-mt-ko-en 워커 → 원문 순서로 시도). 낱말 사전(`GLOSSARY`) 포함 |
+| `src/engines/upscale*.js` | AI 확대 (Real-ESRGAN, ONNX Runtime Web 워커). 조각으로 나눠 처리 |
+| `src/engines/gpu.js` | 쓸 만한 GPU 고르기. 소프트웨어 흉내 GPU는 CPU(WASM)보다 느려서 제외한다 |
+| `vendor/models/` | 사이트에 함께 싣는 작은 모델 (지금은 AI 확대 모델 4.9MB). `tools/`에 변환 스크립트 |
 | `src/video/camera.js` | 카메라 프리셋, 겹치기, 속도 연출, 안전 줌 계산 |
 | `src/video/fx.js` | 시각 효과 프리셋 |
 | `src/video/glsl.js` | 셰이더 (깊이 변위 장면 + 후처리) |
@@ -66,3 +75,5 @@ npm start            # http://127.0.0.1:8080
 - **전환**: `timeline.js`의 `TRANSITIONS`와 `POST_FS`의 `uTrans` 분기.
 - **이미지 엔진**: `generate({ prompt, width, height, seed, signal, onStatus })`가 Blob을 돌려주는 객체를 만들어 `image-tab.js`의 엔진 선택에 연결한다.
 - 무거운 모델은 워커에서 돌리고, 내려받은 파일은 Cache Storage에 넣어 다시 받지 않게 한다.
+- 모델이 몇 MB 수준으로 작고 라이선스가 허락하면 `vendor/models/`에 함께 싣는다(외부 저장소가 사라져도 동작). 출처·해시·변환 방법을 `tools/`에 남긴다. 내려받은 가중치(pickle)는 torch로 바로 열지 말고 제한된 unpickler로 읽는다.
+- GPU를 쓸 때는 `pickGpuAdapter()`로 고른다. `'gpu' in navigator`만 보면 소프트웨어 GPU를 진짜로 착각한다.

@@ -1,5 +1,6 @@
 // Smoothie Studio 진입점
-import { $, $$, bus, hasWebGPU } from './lib/util.js';
+import { $, $$, bus } from './lib/util.js';
+import { pickGpuAdapter } from './engines/gpu.js';
 import { state, loadState } from './state.js';
 import { stage } from './ui/stage.js';
 import { initImageTab } from './ui/image-tab.js';
@@ -7,7 +8,7 @@ import { initVideoTab } from './ui/video-tab.js';
 import { initSceneTab } from './ui/scene-tab.js';
 import { initGalleryTab } from './ui/gallery-tab.js';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 const TABS = ['image', 'video', 'scene', 'gallery'];
 
 loadState();
@@ -44,8 +45,13 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-$('#sys-status').textContent = hasWebGPU() ? 'WebGPU 사용 가능' : 'WebGPU 미지원 (클라우드 엔진 사용)';
-$('#sys-status').classList.toggle('chip-ok', hasWebGPU());
+// 실제로 쓸 수 있는 GPU가 있는지 알려 준다 (AI 깊이·확대가 GPU로 도는지 CPU로 도는지가 여기서 갈린다)
+$('#sys-status').textContent = 'GPU 확인 중…';
+pickGpuAdapter().then((adapter) => {
+  $('#sys-status').textContent = adapter ? 'GPU 가속 사용 가능' : 'GPU 가속 없음 · CPU로 동작';
+  $('#sys-status').title = adapter ? 'AI 기능이 그래픽 카드(WebGPU)로 빠르게 돕니다' : '이 브라우저·기기에서는 AI 기능이 CPU로 돌아 조금 느립니다';
+  $('#sys-status').classList.toggle('chip-ok', !!adapter);
+});
 $('#app-version').textContent = `v${VERSION}`;
 
 showTab(location.hash.slice(1) || 'image');

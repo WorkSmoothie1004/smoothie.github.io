@@ -1,0 +1,223 @@
+// 스테이지: 미리보기 캔버스 + 재생 컨트롤 + 내보내기. 영상 탭과 씬빌더 탭이 하나의 캔버스를 함께 쓴다.
+import { Renderer } from '../video/renderer.js';
+import { SourceManager } from '../video/sources.js';
+import { frameAt, layout, assetIdsOf } from '../video/timeline.js';
+import { exportVideo } from '../video/exporter.js';
+import { FX_DEFAULTS } from '../video/fx.js';
+import { state, outputDims } from '../state.js';
+import { bus, el, fmtTime, fmtBytes, toast, downloadBlob, makeThumb } from '../lib/util.js';
+import { addVideoAsset, addImageAsset } from '../lib/assets.js';
+import { depthStatus } from '../engines/depth.js';
+
+const PREVIEW_SHORT = 720;
+
+class Stage {
+  constructor() {
+    this.mode = 'draft'; // 'draft'(영상 탭의 샷 하나) | 'scene'(씬빌더 전체)
+    this.time = 0;
+    this.playing = false;
+    this.exporting = false;
+    this._refreshToken = 0;
+
+    this.canvas = el('canvas', { class: 'stage-canvas', width: 1280, height: 720 });
+    this.empty = el('div', { class: 'stage-empty' }, el('div', { class: 'stage-empty-icon' }, '🎬'), el('p', {}, '이미지를 고르면 여기에서 바로 움직임을 볼 수 있어요'));
+    this.progress = el('div', { class: 'stage-progress', hidden: true });
+    this.playBtn = el('button', { class: 'btn icon-btn', title: '재생/일시정지 (스페이스)', 'aria-label': '재생', onclick: () => this.toggle() }, '▶');
+    this.scrub = el('input', { type: 'range', class: 'scrub', min: 0, max: 1000, value: 0, 'aria-label': '재생 위치', oninput: () => this.seek((this.scrub.value / 1000) * this.total()) });
+    this.timeLabel = el('span', { class: 'time-label' }, '0:00.0 / 0:00.0');
+    this.depthChip = el('span', { class: 'chip chip-muted', title: '깊이 맵 상태' }, '');
+    this.depthBtn = el('button', {
+      class: 'btn btn-small', title: 'AI가 읽은 깊이 맵 보기 (밝을수록 가까움)', 'aria-pressed': 'false',
+      onclick: () => {
+        if (!this.renderer) return;
+        this.renderer.showDepth = !this.renderer.showDepth;
+        this.depthBtn.classList.toggle('btn-accent', this.renderer.showDepth);
+        this.depthBtn.setAttribute('aria-pressed', String(this.renderer.showDepth));
+        this.draw();
+      },
+    }, '깊이 보기');
+    this.root = el(
+      'div',
+      { class: 'stage' },
+      el('div', { class: 'stage-frame' }, this.canvas, this.empty, this.progress),
+      el('div', { class: 'transport' }, this.playBtn, this.scrub, this.timeLabel, this.depthChip, this.depthBtn)
+    );
+
+    try {
+      this.renderer = new Renderer(this.canvas);
+      this.sources = new SourceManager(this.renderer);
+    } catch (e) {
+      this.error = e.message;
+      this.empty.replaceChildren(el('p', {}, e.message));
+    }
+
+    bus.on('depth:updated', () => { this._updateDepthChip(); if (!this.playing) this.draw(); });
+    bus.on('source:ready', () => { if (!this.playing) this.draw(); });
+    bus.on('depth:status', () => this._updateDepthChip());
+    bus.on('draft:changed', () => this.mode === 'draft' && this.refresh());
+    bus.on('shots:changed', () => this.mode === 'scene' && this.refresh());
+    bus.on('output:changed', () => this.refresh());
+  }
+
+  shots() {
+    return this.mode === 'draft' ? [state.draft] : state.shots;
+  }
+  total() {
+    return layout(this.shots()).total;
+  }
+
+  /** 스테이지를 다른 탭의 컨테이너로 옮긴다 */
+  mount(container, mode) {
+    if (this.mode !== mode) {
+      this.pause();
+      this.time = 0;
+    }
+    this.mode = mode;
+    container.append(this.root);
+    this.refresh();
+  }
+
+  async refresh() {
+    if (!this.renderer || this.exporting) return;
+    const token = ++this._refreshToken;
+    const { width, height } = outputDims(PREVIEW_SHORT);
+    this.renderer.setSize(width, height);
+    this.canvas.style.aspectRatio = `${width} / ${height}`;
+    const ids = assetIdsOf(this.shots());
+    this.empty.hidden = ids.length > 0;
+    this.time = Math.min(this.time, Math.max(0, this.total()));
+    this.draw();
+    try {
+      await this.sources.ensureAll(ids);
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    if (token === this._refreshToken) {
+      this._updateDepthChip();
+      this.draw();
+    }
+  }
+
+  draw() {
+    if (!this.renderer || this.exporting) return;
+    const shots = this.shots();
+    const frame = frameAt(shots, this.time, this.sources.get, this.renderer.aspect);
+    this.renderer.render(frame);
+    const total = this.total();
+    this.scrub.value = total > 0 ? Math.round((this.time / total) * 1000) : 0;
+    this.timeLabel.textContent = `${fmtTime(this.time)} / ${fmtTime(total)}`;
+    bus.emit('stage:time', { time: this.time, shotIndex: frame?.shotIndex ?? -1 });
+  }
+
+  _updateDepthChip() {
+    if (!this.sources) return;
+    const ids = assetIdsOf(this.shots());
+    if (!ids.length) { this.depthChip.textContent = ''; return; }
+    const pending = this.sources.hasPendingDepth(ids);
+    const allAI = ids.every((id) => this.sources.depthKind(id) === 'ai');
+    this.depthChip.className = 'chip ' + (allAI ? 'chip-ok' : pending ? 'chip-busy' : 'chip-muted');
+    this.depthChip.textContent = allAI ? '🧠 AI 깊이 적용됨' : pending ? depthStatus.message || '깊이 계산 중…' : '간이 깊이';
+  }
+
+  play() {
+    if (this.playing || !this.renderer) return;
+    if (!assetIdsOf(this.shots()).length) return;
+    this.playing = true;
+    this.playBtn.textContent = '⏸';
+    this._last = performance.now();
+    if (this.time >= this.total() - 0.02) this.time = 0;
+    const tick = (now) => {
+      if (!this.playing) return;
+      this.time += Math.min(0.1, (now - this._last) / 1000);
+      this._last = now;
+      const total = this.total();
+      if (this.time >= total) this.time = total > 0 ? this.time % total : 0;
+      this.draw();
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  pause() {
+    this.playing = false;
+    this.playBtn.textContent = '▶';
+  }
+  toggle() {
+    this.playing ? this.pause() : this.play();
+  }
+  seek(t) {
+    this.time = Math.max(0, Math.min(t, this.total()));
+    this.draw();
+  }
+
+  /** 현재 프레임을 이미지로 갤러리에 저장 (효과 제외 옵션) */
+  async snapshotToGallery({ withFx = true, time = this.time, meta = {} } = {}) {
+    const full = outputDims(); // 미리보기 크기가 아니라 출력 해상도로 저장
+    this.renderer.setSize(full.width, full.height);
+    const frame = frameAt(this.shots(), time, this.sources.get, this.renderer.aspect);
+    if (!frame) return null;
+    if (!withFx) frame.fx = FX_DEFAULTS;
+    this.renderer.render(frame);
+    const blob = await this.renderer.snapshot('image/png');
+    this.refresh();
+    return addImageAsset(blob, { source: 'snapshot', ...meta });
+  }
+
+  async exportVideo() {
+    if (this.exporting || !this.renderer) return;
+    const shots = this.shots();
+    const ids = assetIdsOf(shots);
+    if (!ids.length) return toast('먼저 이미지를 선택해 주세요', 'warn');
+    this.pause();
+    const ctrl = new AbortController();
+    const label = el('span', {}, '준비 중…');
+    const bar = el('div', { class: 'bar' }, el('i'));
+    this.progress.replaceChildren(label, bar, el('button', { class: 'btn btn-small', onclick: () => ctrl.abort() }, '취소'));
+    this.progress.hidden = false;
+    try {
+      await this.sources.ensureAll(ids);
+      if (this.sources.hasPendingDepth(ids)) {
+        label.textContent = 'AI 깊이 계산을 기다리는 중…';
+        await this.sources.settle(ids);
+      }
+      this.exporting = true;
+      this.renderer.showDepth = false;
+      this.depthBtn.classList.remove('btn-accent');
+      const full = outputDims();
+      this.renderer.setSize(full.width, full.height);
+      const aspect = this.renderer.aspect;
+      const duration = layout(shots).total;
+      const result = await exportVideo({
+        canvas: this.canvas,
+        drawFrame: (t) => this.renderer.render(frameAt(shots, t, this.sources.get, aspect)),
+        duration,
+        fps: state.output.fps,
+        signal: ctrl.signal,
+        onProgress: (r) => {
+          label.textContent = `영상 만드는 중… ${Math.round(r * 100)}%`;
+          bar.firstChild.style.width = `${r * 100}%`;
+        },
+      });
+      this.renderer.render(frameAt(shots, Math.min(duration * 0.5, 1), this.sources.get, aspect));
+      const thumb = await makeThumb(await this.renderer.snapshot('image/jpeg'));
+      await addVideoAsset(result.blob, thumb, {
+        width: full.width, height: full.height, fps: state.output.fps, duration, ext: result.ext, codec: result.codec,
+        shots: shots.length,
+      });
+      downloadBlob(result.blob, `smoothie-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${result.ext}`);
+      toast(`영상 완성! ${result.ext.toUpperCase()} · ${full.width}×${full.height} · ${fmtBytes(result.blob.size)} — 갤러리에도 저장했어요`, 'ok', 6000);
+      return result;
+    } catch (e) {
+      if (e.name === 'AbortError') toast('내보내기를 취소했습니다', 'warn');
+      else {
+        console.error(e);
+        toast('내보내기 실패: ' + e.message, 'error', 7000);
+      }
+    } finally {
+      this.exporting = false;
+      this.progress.hidden = true;
+      this.refresh();
+    }
+  }
+}
+
+export const stage = new Stage();

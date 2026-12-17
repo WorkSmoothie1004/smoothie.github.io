@@ -5,11 +5,12 @@ import {
   DEFAULT_URL, normalizeUrl, launchCommand, loadComfySettings, saveComfySettings, addressKind,
   refreshComfy, ensureComfy, comfyInfo, runWorkflow, uploadImage, localAccessState,
 } from '../engines/comfy.js';
-import { WAN_FILES, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_FPS, findWanModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow } from '../engines/comfy-workflows.js';
+import { WAN_FILES, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_FPS, findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow } from '../engines/comfy-workflows.js';
+import { findMentions, castPrompt } from '../lib/characters.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { state } from '../state.js';
 import { assetCard, pickImage } from './cards.js';
-import { translationNote } from './image-tab.js';
+import { translationNote, generateImage, castChips } from './image-tab.js';
 
 const COMFY_HOME = 'https://github.com/comfyanonymous/ComfyUI';
 
@@ -317,16 +318,38 @@ export function initAiTab(root) {
           throw new Error(models.nodesMissing.length ? 'ComfyUI가 오래돼 영상 기능이 없습니다. ComfyUI를 최신으로 업데이트해 주세요.' : `영상 모델 파일이 없습니다: ${models.missing.map((f) => f.file).join(', ')}. 「처음이라면」 안내의 3번을 따라 넣은 뒤 「연결 확인」을 눌러 주세요.`);
         }
       }
+      const size = VIDEO_SIZES.find((s) => s.id === ui.size) || VIDEO_SIZES[0];
+      const seedValue = Number(seed.value) || randomSeed();
+      const mentioned = findMentions(text);
+      // 캐릭터가 나오는데 시작 이미지가 없으면, 기준 그림을 보고 첫 장면부터 그린다. 그래야 영상 속 생김새가 기준 그림과 같아진다.
+      if (ui.mode === 'wan' && mentioned.length && !ui.startId) {
+        if (findKleinModels(info).ready && mentioned.some((c) => c.refId)) {
+          report('캐릭터 기준 그림으로 첫 장면을 그리는 중…', null);
+          const frame = await generateImage({
+            prompt: text, styleId: 'none', engineId: 'comfy', width: size.width, height: size.height, seed: seedValue, signal,
+            onStatus: (s) => report(`첫 장면: ${s}`, null), meta: { note: 'AI 영상 첫 장면' },
+          });
+          await setStart(frame.id);
+        } else {
+          toast('캐릭터 기준 그림을 보고 그리는 모델(FLUX.2 klein)이나 기준 그림이 없어, 생김새 설명만으로 만듭니다. 기준 그림과 다르게 나올 수 있습니다.', 'warn', 7000);
+        }
+      }
       let promptEn = text;
-      if (text && state.translate && hasKorean(text)) {
-        const tr = await translatePrompt(text, { signal, onStatus: (s) => report(s, null) });
-        promptEn = tr.text;
+      const showSent = (tr) => {
         translated.textContent = translationNote(tr);
         translated.classList.toggle('warn', tr.via === 'failed');
         translated.hidden = false;
+      };
+      if (mentioned.length) {
+        // 영상 모델은 그림을 따로 받지 않으므로(시작 이미지 한 장뿐) 누가 누구인지 생김새 설명으로 알려 준다
+        const built = await castPrompt(text, { reference: false, translate: state.translate, signal, onStatus: (s) => report(s, null) });
+        promptEn = built.prompt;
+        showSent({ text: built.prompt, via: built.translation?.via === 'failed' ? 'failed' : 'cast' });
+      } else if (text && state.translate && hasKorean(text)) {
+        const tr = await translatePrompt(text, { signal, onStatus: (s) => report(s, null) });
+        promptEn = tr.text;
+        showSent(tr);
       }
-      const size = VIDEO_SIZES.find((s) => s.id === ui.size) || VIDEO_SIZES[0];
-      const seedValue = Number(seed.value) || randomSeed();
       let workflow;
       if (ui.mode === 'wan') {
         report('시작 이미지를 내 PC로 보내는 중…', null);
@@ -338,6 +361,7 @@ export function initAiTab(root) {
       }
       const results = await runWorkflow(info.url, workflow, { signal, onStatus: report });
       const meta = { prompt: text || undefined, seed: seedValue, model: ui.mode === 'wan' ? 'wan2.2-5b' : `custom:${ui.customName}`, startFrom: ui.startId || undefined };
+      if (mentioned.length) meta.cast = mentioned.map((c) => c.name);
       if (promptEn !== text) meta.promptEn = promptEn;
       let videos = 0;
       let images = 0;
@@ -423,6 +447,7 @@ export function initAiTab(root) {
       slotNote,
       el('label', { class: 'field-label', for: 'ai-prompt' }, '프롬프트 (어떻게 움직일지)'),
       prompt,
+      castChips(prompt, 'ai-cast'),
       translated,
       wanBox,
       customBox,
@@ -468,7 +493,7 @@ export function initAiTab(root) {
     customBox.hidden = ui.mode !== 'custom';
     goBtn.textContent = ui.mode === 'wan' ? '🎬 AI 영상 만들기' : '▶ 내 워크플로 실행';
     slotNote.textContent = ui.mode === 'wan'
-      ? '비워 두면 글만으로 만듭니다. 캐릭터를 유지하려면 그 캐릭터가 나온 그림을 넣으세요.'
+      ? '비워 두면 글만으로 만듭니다. 프롬프트에 @캐릭터를 쓰면 기준 그림을 보고 첫 장면부터 그려서 시작합니다(FLUX.2 klein 필요).'
       : '워크플로에 이미지 불러오기(Load Image)가 있을 때만 쓰입니다.';
     wfClear.hidden = !ui.custom;
     if (ui.custom) {

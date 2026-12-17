@@ -73,6 +73,28 @@ const GLOSSARY = [
   ['우주비행사', 'astronaut', ['astronaut']],
   ['로봇', 'robot', ['robot']],
   ['용', 'dragon', ['dragon']],
+  // 캐릭터 생김새에 자주 쓰는 말 (번역 모델이 품종·소품 이름을 자주 틀린다)
+  ['허스키', 'husky', ['husky']],
+  ['시바견', 'Shiba Inu', ['shiba']],
+  ['코기', 'corgi', ['corgi']],
+  ['푸들', 'poodle', ['poodle']],
+  ['리트리버', 'retriever', ['retriever']],
+  ['포메라니안', 'Pomeranian', ['pomeranian']],
+  ['말티즈', 'Maltese dog', ['maltese']],
+  ['햄스터', 'hamster', ['hamster']],
+  ['수달', 'otter', ['otter']],
+  ['너구리', 'raccoon', ['raccoon', 'racoon']],
+  ['고슴도치', 'hedgehog', ['hedgehog']],
+  ['펭귄', 'penguin', ['penguin']],
+  ['판다', 'panda', ['panda']],
+  ['안경', 'glasses', ['glasses', 'spectacles']],
+  ['리본', 'ribbon bow', ['ribbon', 'bow']],
+  ['잠옷', 'pajamas', ['pajama', 'pyjama']],
+  ['목도리', 'scarf', ['scarf']],
+  ['후드티', 'hoodie', ['hoodie', 'hood']],
+  ['속눈썹', 'eyelashes', ['eyelash', 'lashes']],
+  ['펠트', 'felt texture', ['felt']],
+  ['봉제인형', 'plush toy', ['plush', 'stuffed']],
 ];
 
 /** 결과에 빠진 핵심어를 뒤에 덧붙인다. */

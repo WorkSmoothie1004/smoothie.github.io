@@ -1,11 +1,13 @@
 // 이미지 스튜디오 탭
 import { el, bus, toast, randomSeed } from '../lib/util.js';
-import { listAssets, addImageAsset } from '../lib/assets.js';
+import { listAssets, addImageAsset, thumbUrlById } from '../lib/assets.js';
 import { cloudEngine } from '../engines/cloud.js';
 import { localEngine } from '../engines/sdturbo.js';
-import { comfyEngine, pickCheckpoint } from '../engines/comfy-image.js';
-import { comfyInfo, saveComfySettings, localAccessState, addressKind } from '../engines/comfy.js';
+import { comfyEngine, pickImageModel, KLEIN_ID } from '../engines/comfy-image.js';
+import { comfyInfo, loadComfySettings, saveComfySettings, localAccessState, addressKind } from '../engines/comfy.js';
+import { findKleinModels } from '../engines/comfy-workflows.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
+import { listCharacters, findMentions, castPrompt, MAX_CAST } from '../lib/characters.js';
 import { state, saveState } from '../state.js';
 import { assetCard } from './cards.js';
 
@@ -35,30 +37,90 @@ export const IMAGE_SIZES = [
 const ENGINES = { cloud: cloudEngine, local: localEngine, comfy: comfyEngine };
 
 /**
- * 프롬프트로 이미지 한 장을 만들어 갤러리에 저장한다. (영상 탭의 '텍스트→영상'에서도 사용)
+ * 프롬프트로 이미지 한 장을 만들어 갤러리에 저장한다. (영상 탭의 '텍스트→영상', 캐릭터 탭, AI 영상 탭에서도 사용)
  * 한국어 프롬프트는 영어로 옮겨서 엔진에 보낸다. 갤러리에는 원문(prompt)과 영어(promptEn)를 함께 남긴다.
+ * 프롬프트에 @캐릭터이름 이 있으면: 기준 그림을 볼 수 있는 엔진(내 PC의 FLUX.2 klein)에는 그림을 함께 보내고,
+ * 그렇지 않은 엔진에는 생김새 설명만 붙인다.
+ * engineId·width·height 를 주면 화면에서 고른 엔진·화면비 대신 그것을 쓴다. meta 는 갤러리 기록에 더할 값.
  */
-export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9', seed = randomSeed(), signal, onStatus, onTranslated }) {
+export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9', seed = randomSeed(), signal, onStatus, onTranslated, engineId = state.engine, width = 0, height = 0, meta: extra = {} }) {
   const style = STYLES.find((s) => s.id === styleId) || STYLES[0];
-  const engine = ENGINES[state.engine] || cloudEngine;
-  const size = engine.id === 'local' ? { width: 512, height: 512 } : IMAGE_SIZES.find((s) => s.id === sizeId) || IMAGE_SIZES[0];
-  let promptEn = prompt;
-  if (state.translate && hasKorean(prompt)) {
-    const tr = await translatePrompt(prompt, { signal, onStatus });
-    promptEn = tr.text;
-    onTranslated?.(tr);
+  const engine = ENGINES[engineId] || cloudEngine;
+  const size = width && height ? { width, height } : engine.id === 'local' ? { width: 512, height: 512 } : IMAGE_SIZES.find((s) => s.id === sizeId) || IMAGE_SIZES[0];
+  let fullPrompt;
+  let refs = [];
+  let cast = null;
+  if (findMentions(prompt).length) {
+    const reference = !!(await engine.referenceReady?.({ signal, onStatus }));
+    cast = await castPrompt(prompt, { reference, translate: state.translate, style: style.suffix, signal, onStatus });
+    fullPrompt = cast.prompt;
+    refs = cast.refs;
+    onTranslated?.({ text: cast.prompt, via: cast.translation?.via === 'failed' ? 'failed' : 'cast' });
+  } else {
+    let promptEn = prompt;
+    if (state.translate && hasKorean(prompt)) {
+      const tr = await translatePrompt(prompt, { signal, onStatus });
+      promptEn = tr.text;
+      onTranslated?.(tr);
+    }
+    fullPrompt = style.suffix ? `${promptEn}, ${style.suffix}` : promptEn;
+    if (promptEn !== prompt) extra = { promptEn, ...extra };
   }
-  const fullPrompt = style.suffix ? `${promptEn}, ${style.suffix}` : promptEn;
-  const blob = await engine.generate({ prompt: fullPrompt, width: size.width, height: size.height, seed, signal, onStatus });
-  const meta = { prompt, style: style.id, seed, engine: engine.id, source: 'generated' };
-  if (promptEn !== prompt) meta.promptEn = promptEn;
+  const blob = await engine.generate({ prompt: fullPrompt, width: size.width, height: size.height, seed, signal, onStatus, refs });
+  const meta = { prompt, style: style.id, seed, engine: engine.id, source: 'generated', ...extra };
+  if (cast) {
+    meta.promptEn = cast.prompt;
+    meta.cast = cast.cast.map((c) => c.name);
+    meta.castMode = cast.reference ? 'reference' : 'describe'; // 기준 그림을 보고 그렸는지, 설명만 보냈는지
+  }
   return addImageAsset(blob, meta);
 }
 
 /** 번역 결과를 한 줄로 보여 주는 문구 */
 export function translationNote(tr) {
   if (tr.via === 'failed') return '⚠ 번역기를 불러오지 못해 한국어 그대로 보냈습니다. 영어로 쓰면 더 잘 그려집니다.';
+  if (tr.via === 'cast') return `보낸 프롬프트: ${tr.text}`;
   return `영어로 옮김: ${tr.text}`;
+}
+
+/**
+ * 프롬프트 칸 아래에 붙이는 「등장 캐릭터」 줄: 캐릭터 단추를 누르면 @이름 이 프롬프트에 들어간다.
+ * @param {HTMLTextAreaElement} input
+ * @param {string} id 줄의 id (점검에서 찾는 데 쓴다)
+ */
+export function castChips(input, id) {
+  const row = el('div', { class: 'cast-row', id });
+  const insert = (name) => {
+    const at = input.selectionStart ?? input.value.length;
+    const before = input.value.slice(0, at);
+    const after = input.value.slice(input.selectionEnd ?? at);
+    const token = `${before && !/\s$/.test(before) ? ' ' : ''}@${name}`;
+    input.value = before + token + (after.startsWith(' ') || !after ? after : ' ' + after);
+    const pos = (before + token).length;
+    input.focus();
+    input.setSelectionRange(pos, pos);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  let drawn = 0; // 그리는 사이에 목록이 또 바뀌면 늦게 끝난 옛 결과는 버린다
+  const render = async () => {
+    const turn = ++drawn;
+    const chars = listCharacters();
+    if (!chars.length) {
+      row.replaceChildren(el('button', { class: 'link-btn', onclick: () => bus.emit('tab:show', 'character') }, '🎭 캐릭터를 등록하면 @이름으로 불러, 같은 생김새로 계속 그릴 수 있습니다 →'));
+      return;
+    }
+    const chips = await Promise.all(chars.map(async (c) => {
+      const url = c.refId ? await thumbUrlById(c.refId) : null;
+      return el('button', { class: 'cast-chip', dataset: { name: c.name }, title: `${c.desc} — 누르면 프롬프트에 @${c.name} 을 넣습니다`, onclick: () => insert(c.name) },
+        url ? el('img', { src: url, alt: '' }) : el('span', { class: 'cast-noimg' }, '?'), `@${c.name}`);
+    }));
+    if (turn !== drawn) return;
+    row.replaceChildren(el('span', { class: 'cast-label' }, '등장 캐릭터'), ...chips);
+  };
+  bus.on('characters:changed', render);
+  bus.on('assets:changed', render);
+  render();
+  return row;
 }
 
 export function initImageTab(root) {
@@ -69,6 +131,7 @@ export function initImageTab(root) {
     placeholder: '예) 노을 지는 붉은 사막 행성에 서 있는 우주비행사, 하늘에는 고리가 있는 거대한 행성',
   });
   const translated = el('p', { class: 'hint translated', id: 'img-translated', hidden: true });
+  const castNote = el('p', { class: 'hint cast-note', id: 'img-cast-note', hidden: true });
   const trToggle = el('input', { type: 'checkbox', id: 'img-translate', checked: state.translate, onchange: () => { state.translate = trToggle.checked; saveState(); } });
   const seed = el('input', { type: 'number', id: 'img-seed', min: 0, max: 2147483647, value: randomSeed(), 'aria-label': '시드' });
   const status = el('p', { class: 'status-line', 'aria-live': 'polite' });
@@ -97,16 +160,58 @@ export function initImageTab(root) {
     );
 
   const sizeRow = chipRow(IMAGE_SIZES, () => ui.size, (v) => (ui.size = v));
-  // 내 PC 엔진: ComfyUI에 있는 그림 모델 중 하나를 고른다
-  const ckpt = el('select', { id: 'img-ckpt', 'aria-label': '그림 모델', onchange: () => saveComfySettings({ ckpt: ckpt.value }) });
-  const ckptRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '그림 모델 (ComfyUI의 models/checkpoints)'), ckpt);
+  // 내 PC 엔진: ComfyUI에 있는 그림 모델 중 하나를 고른다. FLUX.2 klein 이 있으면 맨 위에 둔다(캐릭터 기준 그림을 볼 수 있는 모델).
+  const ckpt = el('select', { id: 'img-ckpt', 'aria-label': '그림 모델', onchange: () => { saveComfySettings({ ckpt: ckpt.value }); updateCastNote(); } });
+  const ckptRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '그림 모델 (내 PC의 ComfyUI에 있는 것)'), ckpt);
+  // 기준 그림을 읽는 크기: 작게 하면 빠르고 메모리를 덜 쓰지만 생김새의 잔 부분을 덜 지킨다
+  const refSize = el('select', { id: 'img-refsize', 'aria-label': '기준 그림을 읽는 크기', onchange: () => saveComfySettings({ refMegapixels: Number(refSize.value) }) },
+    el('option', { value: '1' }, '또렷하게 (기본)'), el('option', { value: '0.5' }, '보통'), el('option', { value: '0.25' }, '빠르게 (작게 읽음)'));
+  refSize.value = ['1', '0.5', '0.25'].includes(String(loadComfySettings().refMegapixels)) ? String(loadComfySettings().refMegapixels) : '1';
+  const refRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '캐릭터 기준 그림을 읽는 크기'), refSize);
   const fillCheckpoints = (info) => {
     const list = info?.lists?.checkpoints || [];
-    ckpt.replaceChildren(...list.map((n) => el('option', { value: n }, n)));
-    const chosen = pickCheckpoint(info);
-    if (chosen) ckpt.value = chosen;
+    const klein = findKleinModels(info).ready;
+    ckpt.replaceChildren(
+      ...(klein ? [el('option', { value: KLEIN_ID }, 'FLUX.2 klein 4B — 캐릭터 유지')] : []),
+      ...list.map((n) => el('option', { value: n }, n))
+    );
+    const chosen = pickImageModel(info);
+    if (chosen) ckpt.value = chosen.kind === 'klein' ? KLEIN_ID : chosen.name;
+    refRow.hidden = state.engine !== 'comfy' || !klein;
+    updateCastNote();
   };
   bus.on('comfy:changed', fillCheckpoints);
+
+  /** 프롬프트에 @캐릭터가 있으면, 이번 엔진이 기준 그림을 보고 그리는지 설명만 보내는지 미리 알려 준다 */
+  function updateCastNote() {
+    const all = findMentions(prompt.value);
+    castNote.hidden = !all.length;
+    if (!all.length) return;
+    const cast = all.slice(0, MAX_CAST);
+    const names = cast.map((c) => `@${c.name}`).join(' · ');
+    const canSee = state.engine === 'comfy' && findKleinModels(comfyInfo()).ready;
+    const noRef = cast.filter((c) => !c.refId);
+    let text;
+    if (canSee) {
+      const seen = cast.filter((c) => c.refId);
+      text = seen.length ? `✔ ${names} — 기준 그림을 보고 그립니다 (FLUX.2 klein).` : `⚠ ${names} — 기준 그림이 없어 생김새 설명만 보냅니다. 「캐릭터」 탭에서 기준 그림을 정해 주세요.`;
+      if (seen.length && noRef.length) text += ` ${noRef.map((c) => `@${c.name}`).join(' · ')}는 기준 그림이 없어 설명만 씁니다.`;
+    } else {
+      text = `⚠ ${names} — 지금 엔진은 기준 그림을 볼 수 없어 생김새 설명만 보냅니다. 비슷하게 나오지만 똑같지는 않습니다. 똑같이 유지하려면 「내 PC」 엔진과 FLUX.2 klein 모델이 필요합니다(「캐릭터」 탭에 안내).`;
+    }
+    if (all.length > MAX_CAST) text += ` 한 장면에는 ${MAX_CAST}명까지만 넣습니다.`;
+    castNote.textContent = text;
+    castNote.classList.toggle('warn', !canSee || cast.every((c) => !c.refId));
+  }
+  prompt.addEventListener('input', updateCastNote);
+  bus.on('characters:changed', updateCastNote);
+  // 캐릭터 탭의 「그리기」
+  bus.on('image:mention', (name) => {
+    if (!findMentions(prompt.value).some((c) => c.name === name)) prompt.value = `${prompt.value.trim()}${prompt.value.trim() ? ' ' : ''}@${name} `;
+    updateCastNote();
+    bus.emit('tab:show', 'image');
+    prompt.focus();
+  });
 
   const updateEngine = async ({ byUser = false } = {}) => {
     const eng = ENGINES[state.engine] || cloudEngine;
@@ -114,6 +219,8 @@ export function initImageTab(root) {
     engineNote.classList.remove('warn');
     sizeRow.classList.toggle('disabled', state.engine === 'local');
     ckptRow.hidden = state.engine !== 'comfy';
+    refRow.hidden = true;
+    updateCastNote();
     saveState();
     if (state.engine === 'local') {
       const res = await localEngine.check();
@@ -142,6 +249,8 @@ export function initImageTab(root) {
       el('h2', {}, '이미지 스튜디오'),
       el('label', { class: 'field-label', for: 'img-prompt' }, '프롬프트'),
       prompt,
+      castChips(prompt, 'img-cast'),
+      castNote,
       el('label', { class: 'check check-tight', for: 'img-translate' }, trToggle, '한국어를 영어로 자동 번역'),
       translated,
       el('p', { class: 'hint' }, '한국어로 써도 됩니다. 장면·피사체·분위기·빛을 구체적으로 적어 보세요.'),
@@ -164,6 +273,7 @@ export function initImageTab(root) {
         'engine-chips'
       ),
       ckptRow,
+      refRow,
       engineNote,
       goBtn,
       cancelBtn,

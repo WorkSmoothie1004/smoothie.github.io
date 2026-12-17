@@ -158,6 +158,16 @@ export async function coverResize(blob, width, height) {
   return canvasToBlob(c, 'image/png');
 }
 
+/** 파일 내용으로 만든 짧은 이름표(16진수 16자). 같은 그림은 늘 같은 값이 나온다. */
+export async function blobHash(blob) {
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    return [...new Uint8Array(digest).slice(0, 8)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return `${blob.size.toString(16)}${Math.random().toString(16).slice(2, 10)}`; // 보안 연결이 아니면 해시 기능이 없다
+  }
+}
+
 export function fmtTime(sec) {
   const s = Math.max(0, sec);
   const m = Math.floor(s / 60);

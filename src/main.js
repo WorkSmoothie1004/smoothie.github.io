@@ -6,17 +6,19 @@ import { stage } from './ui/stage.js';
 import { initImageTab } from './ui/image-tab.js';
 import { initVideoTab } from './ui/video-tab.js';
 import { initAiTab } from './ui/ai-tab.js';
+import { initCharacterTab } from './ui/character-tab.js';
 import { initSceneTab } from './ui/scene-tab.js';
 import { initGalleryTab } from './ui/gallery-tab.js';
 
-export const VERSION = '0.3.0';
-const TABS = ['image', 'video', 'ai', 'scene', 'gallery'];
+export const VERSION = '0.4.0';
+const TABS = ['image', 'character', 'video', 'ai', 'scene', 'gallery'];
 
 loadState();
 
 initImageTab($('#tab-image'));
 const video = initVideoTab($('#tab-video'));
 const ai = initAiTab($('#tab-ai'));
+const character = initCharacterTab($('#tab-character'));
 const scene = initSceneTab($('#tab-scene'));
 initGalleryTab($('#tab-gallery'));
 
@@ -32,6 +34,7 @@ function showTab(name) {
   else if (name === 'scene') stage.mount(scene.stageHost, 'scene');
   else stage.pause();
   if (name === 'ai') ai.autoConnect();
+  if (name === 'character') character.shown();
   if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
 }
 

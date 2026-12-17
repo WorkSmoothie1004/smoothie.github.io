@@ -1,6 +1,7 @@
 // 내 PC(ComfyUI)에 보낼 작업 설명서(워크플로, API 형식)를 만든다.
 // 그림→영상은 ComfyUI에 들어 있는 공식 예제 "Wan2.2 5B TI2V"(video_wan2_2_5B_ti2v)의 노드와 값을 그대로 따랐다.
-// 2026-12 ComfyUI 0.49.0 에서 이 그래프가 서버 검증을 통과하는 것까지 확인했다(실제 생성은 그래픽 카드가 있는 PC에서 확인 필요).
+// 2026-12 ComfyUI 0.49.0 에서 실제 모델 파일로 이 그래프가 돌기 시작하는 것(그리기 12번 중 4번)까지 확인했다.
+// 완성된 영상은 아직 받아 보지 못했다(개발 환경의 메모리 부족). 그래픽 카드가 있는 PC에서 확인이 필요하다.
 
 const HF = 'https://huggingface.co/Comfy-Org';
 
@@ -83,6 +84,84 @@ export function wanImageToVideo({ models, image = null, prompt, negative = WAN_N
     wf[7] = { class_type: 'LoadImage', inputs: { image } };
     wf[8].inputs.start_image = ['7', 0];
   }
+  return wf;
+}
+
+// ── 캐릭터를 지키는 그림 모델: FLUX.2 klein 4B (Apache-2.0, 합쳐서 약 12GB)
+// ComfyUI에 들어 있는 공식 예제 "FLUX.2 Klein 4B Distilled" 의 글→그림·그림 고치기(참고 그림) 구성을 그대로 따랐다.
+// 2026-12 ComfyUI 0.49.0 에서 그래픽 카드 없이(CPU) 실제로 돌려 확인했다: 글만으로 그리기, 참고 그림 1장·2장으로 그리기.
+export const KLEIN_FILES = [
+  {
+    key: 'unet', label: '그림 모델', file: 'flux-2-klein-4b-fp8.safetensors', folder: 'models/diffusion_models', size: '3.8GB',
+    url: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4b-fp8/resolve/main/flux-2-klein-4b-fp8.safetensors',
+    // 'base' 가 붙은 파일은 4번이 아니라 20번 넘게 그려야 하는 다른 모델이라 고르지 않는다
+    match: /flux[-_.]?2[-_.]?klein[-_.](?!base)[^/\\]*4b[^/\\]*\.safetensors$/i,
+  },
+  {
+    key: 'clip', label: '글 이해 모델', file: 'qwen_3_4b.safetensors', folder: 'models/text_encoders', size: '7.5GB',
+    url: `${HF}/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors`,
+    match: /qwen_3_4b[^/\\]*\.safetensors$/i,
+  },
+  {
+    key: 'vae', label: '화면 변환 모델(VAE)', file: 'flux2-vae.safetensors', folder: 'models/vae', size: '0.3GB',
+    url: `${HF}/flux2-klein/resolve/main/split_files/vae/flux2-vae.safetensors`,
+    match: /flux[-_.]?2[-_.]?vae[^/\\]*\.safetensors$/i,
+  },
+];
+/** 한 번에 참고할 수 있는 그림 수 */
+export const KLEIN_MAX_REFS = 4;
+
+/** 연결 정보에서 FLUX.2 klein 4B 파일을 찾는다. */
+export function findKleinModels(info) {
+  const lists = info?.lists || {};
+  const pick = (list, re) => (list || []).find((n) => re.test(n)) || null;
+  const found = { unet: pick(lists.unets, KLEIN_FILES[0].match), clip: pick(lists.clips, KLEIN_FILES[1].match), vae: pick(lists.vaes, KLEIN_FILES[2].match) };
+  const missing = KLEIN_FILES.filter((f) => !found[f.key]);
+  const nodesMissing = ['ReferenceLatent', 'Flux2Scheduler', 'EmptyFlux2LatentImage'].filter((n) => !info?.nodes?.[n]);
+  if (info && lists.clipTypes?.length && !lists.clipTypes.includes('flux2')) nodesMissing.push('CLIPLoader(flux2)');
+  return { ...found, missing, nodesMissing, ready: !missing.length && !nodesMissing.length };
+}
+
+const r16 = (n) => Math.max(256, Math.round(n / 16) * 16);
+
+/**
+ * 글 → 그림, 또는 참고 그림(캐릭터 기준 그림)을 보고 그리기 (FLUX.2 klein 4B, 4번 그리기).
+ * refs 는 uploadImage 가 돌려준 파일 이름들. 프롬프트에서는 순서대로 image 1, image 2 … 로 부른다.
+ * 참고 그림은 refMegapixels(100만 화소 단위) 크기로 줄여서 읽는다. 클수록 생김새를 잘 지키지만 느리고 메모리를 더 쓴다.
+ */
+export function kleinImage({ models, prompt, refs = [], width, height, steps = 4, seed = 0, refMegapixels = 1 }) {
+  const w = r16(width);
+  const h = r16(height);
+  const wf = {
+    1: { class_type: 'UNETLoader', inputs: { unet_name: models.unet, weight_dtype: 'default' } },
+    2: { class_type: 'CLIPLoader', inputs: { clip_name: models.clip, type: 'flux2', device: 'default' } },
+    3: { class_type: 'VAELoader', inputs: { vae_name: models.vae } },
+    4: { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: prompt } },
+    5: { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['4', 0] } },
+  };
+  // 참고 그림은 긍정·부정 조건 양쪽에 차례로 이어 붙인다 (공식 예제의 Reference Conditioning 과 같은 모양)
+  let positive = ['4', 0];
+  let negative = ['5', 0];
+  refs.slice(0, KLEIN_MAX_REFS).forEach((image, i) => {
+    const b = 20 + i * 10;
+    wf[b] = { class_type: 'LoadImage', inputs: { image } };
+    wf[b + 1] = { class_type: 'ImageScaleToTotalPixels', inputs: { image: [String(b), 0], upscale_method: 'lanczos', megapixels: refMegapixels, resolution_steps: 16 } };
+    wf[b + 2] = { class_type: 'VAEEncode', inputs: { pixels: [String(b + 1), 0], vae: ['3', 0] } };
+    wf[b + 3] = { class_type: 'ReferenceLatent', inputs: { conditioning: positive, latent: [String(b + 2), 0] } };
+    wf[b + 4] = { class_type: 'ReferenceLatent', inputs: { conditioning: negative, latent: [String(b + 2), 0] } };
+    positive = [String(b + 3), 0];
+    negative = [String(b + 4), 0];
+  });
+  Object.assign(wf, {
+    6: { class_type: 'CFGGuider', inputs: { model: ['1', 0], positive, negative, cfg: 1 } },
+    7: { class_type: 'Flux2Scheduler', inputs: { steps, width: w, height: h } },
+    8: { class_type: 'EmptyFlux2LatentImage', inputs: { width: w, height: h, batch_size: 1 } },
+    9: { class_type: 'RandomNoise', inputs: { noise_seed: seed } },
+    10: { class_type: 'KSamplerSelect', inputs: { sampler_name: 'euler' } },
+    11: { class_type: 'SamplerCustomAdvanced', inputs: { noise: ['9', 0], guider: ['6', 0], sampler: ['10', 0], sigmas: ['7', 0], latent_image: ['8', 0] } },
+    12: { class_type: 'VAEDecode', inputs: { samples: ['11', 0], vae: ['3', 0] } },
+    13: { class_type: 'SaveImage', inputs: { images: ['12', 0], filename_prefix: 'smoothie/image' } },
+  });
   return wf;
 }
 

@@ -3,6 +3,7 @@ import { el, bus, toast, downloadBlob } from '../lib/util.js';
 import { listAssets, thumbUrl, removeAsset, addImageAsset, getAsset } from '../lib/assets.js';
 import { state, touchDraft } from '../state.js';
 import { upscaleImage, upscaleFactors } from '../engines/upscale.js';
+import { characterOfAsset } from '../lib/characters.js';
 
 export function sendToVideo(assetId, slot = 'srcA') {
   state.draft[slot] = assetId;
@@ -34,7 +35,8 @@ export function assetCard(asset) {
       el('button', {
         class: 'btn btn-small', title: '삭제', 'aria-label': '삭제',
         onclick: async () => {
-          if (!confirm('이 항목을 갤러리에서 삭제할까요?')) return;
+          const owner = !isVideo && characterOfAsset(asset.id);
+          if (!confirm(owner ? `이 그림은 캐릭터 「${owner.name}」의 기준 그림입니다. 지우면 그 캐릭터는 생김새 설명만으로 그리게 됩니다. 그래도 지울까요?` : '이 항목을 갤러리에서 삭제할까요?')) return;
           await removeAsset(asset.id);
           toast('삭제했습니다');
         },
@@ -162,7 +164,7 @@ export function pickImage(title = '이미지 선택') {
     grid.append(el('button', { class: 'picker-tile picker-upload', onclick: () => file.click() }, el('span', {}, '＋'), '내 이미지 올리기'));
     const images = (await listAssets()).filter((a) => a.kind === 'image');
     for (const a of images) {
-      grid.append(el('button', { class: 'picker-tile', title: a.meta?.prompt || '', onclick: () => done(a.id) }, el('img', { src: thumbUrl(a), alt: a.meta?.prompt || '이미지', loading: 'lazy' })));
+      grid.append(el('button', { class: 'picker-tile', dataset: { id: a.id }, title: a.meta?.prompt || '', onclick: () => done(a.id) }, el('img', { src: thumbUrl(a), alt: a.meta?.prompt || '이미지', loading: 'lazy' })));
     }
     if (!images.length) grid.append(el('p', { class: 'hint picker-hint' }, '아직 이미지가 없어요. 이미지 탭에서 만들거나 직접 올려 보세요.'));
   });

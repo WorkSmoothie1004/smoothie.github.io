@@ -29,11 +29,15 @@ function solidPng(size, [r, g, b]) {
 const PNG = solidPng(64, [80, 200, 120]);
 
 const WAN = { unet: 'wan2.2_ti2v_5B_fp16.safetensors', clip: 'umt5_xxl_fp8_e4m3fn_scaled.safetensors', vae: 'wan2.2_vae.safetensors' };
+// 캐릭터 기준 그림을 보고 그리는 모델 (FLUX.2 klein 4B)
+const KLEIN = { unet: 'flux-2-klein-4b-fp8.safetensors', clip: 'qwen_3_4b.safetensors', vae: 'flux2-vae.safetensors' };
 
 export function startMockComfy() {
   const state = {
     cors: null, // 허용할 사이트 주소. null 이면 막는다
     models: false, // Wan 2.2 파일이 들어 있는지
+    klein: false, // FLUX.2 klein 4B 파일이 들어 있는지
+    oldComfy: false, // true 면 FLUX.2 용 기능(노드)이 없는 오래된 ComfyUI 흉내
     checkpoints: ['dreamy-v1.safetensors', 'toon-xl.safetensors'],
     pollsBeforeDone: 2, // 몇 번 물어본 뒤에 끝났다고 답할지
     failWith: null, // 'oom' 이면 실행 중 메모리 부족 오류
@@ -48,16 +52,22 @@ export function startMockComfy() {
 
   const objectInfo = (cls) => {
     const list = (arr) => [arr, {}];
+    const files = (key) => [...(state.models ? [WAN[key]] : []), ...(state.klein ? [KLEIN[key]] : [])];
     const table = {
       CheckpointLoaderSimple: { input: { required: { ckpt_name: list(state.checkpoints) } } },
-      UNETLoader: { input: { required: { unet_name: list(state.models ? [WAN.unet] : []), weight_dtype: list(['default']) } } },
-      CLIPLoader: { input: { required: { clip_name: list(state.models ? [WAN.clip] : []), type: list(['wan']) } } },
+      UNETLoader: { input: { required: { unet_name: list(files('unet')), weight_dtype: list(['default']) } } },
+      CLIPLoader: { input: { required: { clip_name: list(files('clip')), type: list(state.oldComfy ? ['wan'] : ['wan', 'flux2']) } } },
       // 새 형식(['COMBO', {options}])도 읽는지 보려고 VAE 목록은 새 형식으로 준다
-      VAELoader: { input: { required: { vae_name: ['COMBO', { options: state.models ? [WAN.vae, 'pixel_space'] : ['pixel_space'] }] } } },
+      VAELoader: { input: { required: { vae_name: ['COMBO', { options: [...files('vae'), 'pixel_space'] }] } } },
       Wan22ImageToVideoLatent: { input: { required: { vae: ['VAE', {}] } } },
       CreateVideo: { input: { required: { images: ['IMAGE', {}] } } },
       SaveVideo: { input: { required: { video: ['VIDEO', {}] } } },
       RepeatImageBatch: { input: { required: { image: ['IMAGE', {}] } } },
+      ...(state.oldComfy ? {} : {
+        ReferenceLatent: { input: { required: { conditioning: ['CONDITIONING', {}] }, optional: { latent: ['LATENT', {}] } } },
+        Flux2Scheduler: { input: { required: { steps: ['INT', {}], width: ['INT', {}], height: ['INT', {}] } } },
+        EmptyFlux2LatentImage: { input: { required: { width: ['INT', {}], height: ['INT', {}], batch_size: ['INT', {}] } } },
+      }),
     };
     return table[cls] ? { [cls]: table[cls] } : {};
   };
@@ -98,6 +108,13 @@ export function startMockComfy() {
         const name = node.inputs?.ckpt_name;
         if (node.class_type === 'CheckpointLoaderSimple' && !state.checkpoints.includes(name)) {
           return json(400, { error: { type: 'prompt_outputs_failed_validation', message: 'Prompt outputs failed validation', details: '', extra_info: {} }, node_errors: { [id]: { errors: [{ type: 'value_not_in_list', message: 'Value not in list', details: `ckpt_name: '${name}' not in list`, extra_info: { input_name: 'ckpt_name', received_value: name } }], dependent_outputs: [], class_type: node.class_type } } });
+        }
+      }
+      // 실제 서버처럼: input 폴더에 없는 그림을 불러오라고 하면 400 (example.png 는 ComfyUI에 처음부터 들어 있다)
+      for (const [id, node] of Object.entries(prompt || {})) {
+        const image = node.inputs?.image;
+        if (node.class_type === 'LoadImage' && image !== 'example.png' && !state.uploads.some((u) => u.name === image)) {
+          return json(400, { error: { type: 'prompt_outputs_failed_validation', message: 'Prompt outputs failed validation', details: '', extra_info: {} }, node_errors: { [id]: { errors: [{ type: 'custom_validation_failed', message: 'Custom validation failed for node', details: `image - Invalid image file: ${image}`, extra_info: { input_name: 'image' } }], dependent_outputs: [], class_type: node.class_type } } });
         }
       }
       const id = crypto.randomUUID();

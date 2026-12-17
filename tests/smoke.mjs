@@ -19,6 +19,7 @@ const REAL_COMFY = process.argv.find((a) => a.startsWith('--comfy='))?.slice('--
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'smoothie-test-'));
 
 const results = [];
+const failedRequests = []; // 점검이 멈췄을 때 까닭을 찾는 데 쓴다
 async function step(name, fn) {
   const t0 = Date.now();
   try {
@@ -28,6 +29,10 @@ async function step(name, fn) {
   } catch (e) {
     results.push({ name, ok: false, error: e.message });
     console.log(`✘ ${name}\n    ${e.message}`);
+    // 무엇을 하다 멈췄는지 알 수 있게 화면에 떠 있던 안내를 함께 남긴다
+    const seen = await page.evaluate(() => [...document.querySelectorAll('.toast, .tab.active .status-line')].map((n) => n.textContent.trim()).filter(Boolean).join(' | ')).catch(() => '');
+    if (seen) console.log(`    화면 안내: ${seen}`);
+    if (failedRequests.length) console.log(`    실패한 요청: ${failedRequests.slice(-3).join(' | ')}`);
   }
 }
 const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
@@ -42,6 +47,7 @@ const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, a
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
+page.on('requestfailed', (r) => { failedRequests.push(`${r.url().slice(0, 300)} (${r.failure()?.errorText})`); if (failedRequests.length > 20) failedRequests.shift(); });
 // 가짜 ComfyUI를 일부러 꺼 두거나 막아 둔 동안 브라우저가 남기는 연결 실패 기록은 오류로 치지 않는다(앱이 안내문으로 처리한다)
 page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource|net::ERR/.test(m.text()) && !m.text().includes(mockHost)) errors.push(m.text()); });
 // 내 PC 주소의 기본값(8188)에 진짜 ComfyUI가 떠 있어도 점검이 흔들리지 않게, 처음부터 가짜 서버를 가리키게 한다
@@ -97,8 +103,14 @@ const probeFrames = (file) => {
 
 let imgA, imgB, presets, fxList;
 const poll = { calls: 0, requested: '' }; // 모의 무료 이미지 서버가 받은 요청
+const CLOUD_URL = 'https://image.pollinations.ai/**';
+let cloudRoute; // 모의 무료 이미지 서버 (필요한 단계에서만 켠다)
 const sentPrompt = () => decodeURIComponent(new URL(poll.requested).pathname).replace(/^\/prompt\//, '');
 const cardCount = (sel) => page.locator(`${sel} .card:not(.card-skeleton)`).count();
+// 브라우저 내장 번역기(Chrome Translator)와 같은 모양의 모의 객체. window.__translate 를 넣으면 그 답을 쓴다.
+const mockTranslator = () => page.evaluate(() => {
+  window.Translator = { availability: async () => 'available', create: async () => ({ translate: async (text) => (window.__lastTranslated = text, window.__translate?.(text) || 'A small boat on the sea at sunset') }) };
+});
 
 await step('앱이 오류 없이 열린다', async () => {
   await page.goto(url, { waitUntil: 'load' });
@@ -106,7 +118,7 @@ await step('앱이 오류 없이 열린다', async () => {
   const info = await page.evaluate(() => ({ renderer: !!window.__smoothie.stage.renderer, err: window.__smoothie.stage.error }));
   assert(info.renderer, 'WebGL2 렌더러 생성 실패: ' + info.err);
   await page.evaluate(() => { localStorage.clear(); });
-  for (const t of ['video', 'ai', 'scene', 'gallery', 'image']) { await page.click(`.tabs button[data-tab=${t}]`); assert(await page.isVisible(`#tab-${t}`), `${t} 탭이 보이지 않음`); }
+  for (const t of ['character', 'video', 'ai', 'scene', 'gallery', 'image']) { await page.click(`.tabs button[data-tab=${t}]`); assert(await page.isVisible(`#tab-${t}`), `${t} 탭이 보이지 않음`); }
   assert(!errors.length, '콘솔 오류: ' + errors.join(' | '));
 });
 
@@ -239,14 +251,15 @@ await step('이미지 생성: 무료 서버가 제한을 걸어도 기다렸다�
     const buf = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
     return Array.from(buf);
   }));
-  await page.route('https://image.pollinations.ai/**', (route) => {
+  cloudRoute = (route) => {
     poll.calls++;
     poll.requested = route.request().url();
     const calls = poll.calls;
     const cors = { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'Retry-After' };
     if (calls === 1) return route.fulfill({ status: 402, headers: { ...cors, 'retry-after': '1', 'content-type': 'application/json' }, body: '{"error":{"code":"FREE_LIMIT"}}' });
     return route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'image/png' }, body: png });
-  });
+  };
+  await page.route(CLOUD_URL, cloudRoute);
   await page.click('.tabs button[data-tab=image]');
   const before = await page.locator('#img-results .card').count();
   await page.fill('#img-prompt', 'a quiet lake at dawn');
@@ -277,9 +290,7 @@ await step('한국어 프롬프트는 영어로 옮겨서 보낸다 (모의 번�
   assert(unit.ko[0] === false && unit.ko[1] === true, '한국어 감지가 틀림');
 
   // 브라우저 내장 번역기(Chrome Translator)와 같은 모양의 모의 객체를 넣어 전체 흐름을 본다
-  await page.evaluate(() => {
-    window.Translator = { availability: async () => 'available', create: async () => ({ translate: async (text) => (window.__lastTranslated = text, 'A small boat on the sea at sunset') }) };
-  });
+  await mockTranslator();
   await page.click('.tabs button[data-tab=image]');
   await page.click('#tab-image .chips [data-id="none"]');
   let n = await cardCount('#img-results');
@@ -330,7 +341,7 @@ await step('텍스트→영상: 프롬프트로 장면을 그려 바로 샷으�
   await page.click('#vid-text-go');
   await page.waitForFunction((prev) => { const s = window.__smoothie; return s.state.draft.srcA && s.state.draft.srcA !== prev && s.stage.renderer.hasSource(s.state.draft.srcA); }, prev, { timeout: 30000 });
   assert(mean(await sample(0.5)) > 15, '생성한 장면이 미리보기에 나타나지 않음');
-  await page.unroute('https://image.pollinations.ai/**');
+  await page.unroute(CLOUD_URL);
 });
 
 // ── 내 PC 연결 (ComfyUI). 가짜 서버로 흐름을 보고, 진짜 서버는 --comfy 로 본다.
@@ -470,7 +481,7 @@ await step('AI 영상: 메모리 부족·취소·모델 없음을 알기 쉽게 
     const { runWorkflow } = await import('./src/engines/comfy.js');
     const { testVideo } = await import('./src/engines/comfy-workflows.js');
     try {
-      await runWorkflow(base, testVideo({ image: 'x.png' }), { lostCheckEvery: 2 });
+      await runWorkflow(base, testVideo({ image: 'example.png' }), { lostCheckEvery: 2 });
       return { ok: true };
     } catch (e) {
       return { kind: e.kind, message: e.message };
@@ -484,7 +495,7 @@ await step('AI 영상: 메모리 부족·취소·모델 없음을 알기 쉽게 
     const { runWorkflow } = await import('./src/engines/comfy.js');
     const { testVideo } = await import('./src/engines/comfy-workflows.js');
     try {
-      const out = await runWorkflow(base, testVideo({ image: 'x.png' }), { lostCheckEvery: 2 });
+      const out = await runWorkflow(base, testVideo({ image: 'example.png' }), { lostCheckEvery: 2 });
       return { kinds: out.map((r) => r.kind) };
     } catch (e) {
       return { kind: e.kind, message: e.message };
@@ -617,6 +628,337 @@ await step('이미지: 「내 PC」 엔진은 ComfyUI에 있는 그림 모델로
   assert(await page.isHidden('#img-ckpt'), '다른 엔진에서는 그림 모델 고르기가 숨겨져야 함');
 });
 
+// ── 캐릭터
+const chars = () => page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:characters:v1') || '[]'));
+const MONGI_EN = 'an orange baby fox with a green scarf, big brown eyes';
+const DALI_EN = 'a white baby rabbit, pink eyes, yellow raincoat';
+const setTranslations = (table) => page.evaluate((table) => { window.__translate = (text) => table[text]; }, table);
+const waitCard = (n) => page.waitForFunction((n) => document.querySelectorAll('#img-results .card:not(.card-skeleton)').length === n + 1, n, { timeout: 30000 });
+
+await step('캐릭터: 이름 규칙·로마자 표기·@이름 찾기가 맞다', async () => {
+  const unit = await page.evaluate(async () => {
+    const c = await import('./src/lib/characters.js');
+    const list = [{ id: 'a', name: '몽이' }, { id: 'b', name: '몽이짱' }, { id: 'c', name: 'Max' }];
+    return {
+      roman: ['몽이', '달이', '하루', '한별', 'Max2', '!!'].map(c.romanize),
+      bad: ['', '후 니', '@몽이', '가'.repeat(13)].map((n) => !!c.nameProblem(n)),
+      ok: c.nameProblem('몽이'),
+      found: [
+        c.findMentions('@몽이짱이 @몽이를 본다', list).map((x) => x.name),
+        c.findMentions('@max and @몽이, @MAX again', list).map((x) => x.name),
+        c.findMentions('몽이가 걷는다 (@ 없음), 메일 a@b.com', list).map((x) => x.name),
+      ],
+      none: await c.castPrompt('@없는이름 이 걷는다'),
+      gloss: (await import('./src/engines/translate.js')).applyGlossary('아기 허스키, 코랄색 리본, 줄무늬 잠옷', 'Baby Hussky, coral, striped pajamas'),
+    };
+  });
+  assert(unit.roman.join(',') === 'Mongi,Dali,Haru,Hanbyeol,Max2,Character', '로마자 표기가 예상과 다름: ' + unit.roman.join(','));
+  assert(unit.bad.every(Boolean) && unit.ok === null, '이름 규칙이 예상과 다름: ' + JSON.stringify(unit.bad) + ' / ' + unit.ok);
+  assert(JSON.stringify(unit.found) === JSON.stringify([['몽이짱', '몽이'], ['Max', '몽이'], []]), '@이름 찾기가 예상과 다름: ' + JSON.stringify(unit.found));
+  assert(unit.none === null, '등록하지 않은 이름을 캐릭터로 봄');
+  assert(unit.gloss === 'Baby Hussky, coral, striped pajamas, husky, ribbon bow', '번역이 틀린 품종·소품 이름을 덧붙이지 않음: ' + unit.gloss);
+});
+
+await step('캐릭터 탭: 만들고, 고치고, 지우고, 새로 고쳐도 남는다', async () => {
+  await mockTranslator();
+  await setTranslations({ '초록 목도리를 한 주황색 아기 여우, 큰 갈색 눈': MONGI_EN });
+  // 캐릭터가 없을 때: 이미지 탭이 캐릭터 탭으로 안내한다
+  await page.click('.tabs button[data-tab=image]');
+  await page.click('#img-cast .link-btn');
+  assert(await page.isVisible('#tab-character'), '안내 단추가 캐릭터 탭으로 데려가지 않음');
+  assert((await page.textContent('#char-list')).includes('캐릭터를 만들어 두면'), '빈 보관함 안내가 없음');
+  // 이름 규칙을 바로 알려 준다
+  await page.fill('#char-name', '후 니');
+  assert((await page.textContent('#char-name-hint')).includes('띄어쓰기') && (await page.locator('#char-name-hint.warn').count()) === 1, '잘못된 이름을 알려 주지 않음');
+  await page.fill('#char-name', '몽이');
+  const hint = await page.textContent('#char-name-hint');
+  assert(hint.includes('@몽이') && hint.includes('Mongi'), '부르는 방법 안내가 없음: ' + hint);
+  // 생김새를 적지 않으면 저장하지 않는다
+  await page.click('#char-save');
+  await waitToast(/생김새를 적어 주세요/);
+  assert((await chars()).length === 0, '생김새 없이 저장됨');
+  // 한국어 생김새는 영어로 옮겨 저장한다
+  await page.fill('#char-desc', '초록 목도리를 한 주황색 아기 여우, 큰 갈색 눈');
+  await page.click('#char-save');
+  await page.waitForSelector('#char-list .char-card[data-name="몽이"]');
+  let list = await chars();
+  assert(list.length === 1 && list[0].nameEn === 'Mongi' && list[0].descEn === MONGI_EN && list[0].refId === null, '저장한 내용이 예상과 다름: ' + JSON.stringify(list));
+  assert((await page.textContent('#char-status')).includes('「몽이」에 기준 그림이 없어'), '기준 그림이 없다는 안내가 없음');
+  assert((await page.inputValue('#char-name')) === '', '저장한 뒤 칸을 비우지 않음');
+  // 영어 설명을 직접 적었으면 번역하지 않고 그 말을 쓴다
+  await page.evaluate(() => { window.__lastTranslated = null; });
+  await page.fill('#char-name', '직접');
+  await page.fill('#char-desc', '빨간 모자를 쓴 아기 펭귄');
+  await page.fill('#char-desc-en', 'a baby penguin with a red hat');
+  await page.click('#char-save');
+  await page.waitForSelector('#char-list .char-card[data-name="직접"]');
+  list = await chars();
+  assert(list[1].descEn === 'a baby penguin with a red hat' && (await page.evaluate(() => window.__lastTranslated)) === null, '직접 적은 영어 설명을 번역으로 덮어씀: ' + list[1].descEn);
+  page.once('dialog', (d) => d.accept());
+  await page.click('#char-list .char-card[data-name="직접"] [data-act="delete"]');
+  await page.waitForFunction(() => !document.querySelector('#char-list .char-card[data-name="직접"]'));
+  // 영어로 쓴 생김새는 그대로 쓴다
+  await page.fill('#char-name', '달이');
+  await page.fill('#char-desc', 'a white baby rabbit in a yellow raincoat');
+  await page.click('#char-save');
+  await page.waitForSelector('#char-list .char-card[data-name="달이"]');
+  // 같은 이름은 받지 않는다
+  await page.fill('#char-name', '몽이');
+  assert((await page.textContent('#char-name-hint')).includes('같은 이름'), '같은 이름을 알려 주지 않음');
+  await page.fill('#char-desc', 'x');
+  await page.click('#char-save');
+  await waitToast(/같은 이름의 캐릭터가 이미 있습니다/);
+  assert((await chars()).length === 2, '같은 이름으로 저장됨');
+  // 고치기: 영어 설명을 직접 고치면 그 말을 그대로 쓴다
+  await page.click('#char-list .char-card[data-name="달이"] [data-act="edit"]');
+  assert((await page.textContent('#tab-character h2')).includes('캐릭터 고치기 — 달이') && (await page.inputValue('#char-desc')) === 'a white baby rabbit in a yellow raincoat', '고칠 캐릭터를 불러오지 않음');
+  await page.fill('#char-desc-en', DALI_EN);
+  await page.click('#char-save');
+  await page.waitForFunction((en) => JSON.parse(localStorage.getItem('smoothie:characters:v1')).some((c) => c.name === '달이' && c.descEn === en), DALI_EN);
+  list = await chars();
+  assert(list.length === 2 && list[1].desc === 'a white baby rabbit in a yellow raincoat', '고친 뒤 목록이 예상과 다름: ' + JSON.stringify(list));
+  // 지우기 (물어본 뒤)
+  await page.fill('#char-name', '임시');
+  await page.fill('#char-desc', 'a test robot');
+  await page.click('#char-save');
+  await page.waitForSelector('#char-list .char-card[data-name="임시"]');
+  page.once('dialog', (d) => d.dismiss());
+  await page.click('#char-list .char-card[data-name="임시"] [data-act="delete"]');
+  assert((await chars()).length === 3, '취소했는데 지워짐');
+  page.once('dialog', (d) => d.accept());
+  await page.click('#char-list .char-card[data-name="임시"] [data-act="delete"]');
+  await page.waitForFunction(() => !document.querySelector('#char-list .char-card[data-name="임시"]'));
+  // 이미지·AI 영상 탭에 캐릭터 단추가 생긴다
+  await page.waitForFunction(() => document.querySelectorAll('#img-cast .cast-chip').length === 2 && document.querySelectorAll('#ai-cast .cast-chip').length === 2).catch(() => { throw new Error('프롬프트 아래의 캐릭터 단추가 목록과 다름'); });
+  // 새로 고쳐도 남아 있다
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.stage);
+  await mockTranslator();
+  await page.click('.tabs button[data-tab=character]');
+  await page.waitForFunction(() => document.querySelectorAll('#char-list .char-card').length === 2);
+  await page.waitForFunction(() => document.querySelectorAll('#img-cast .cast-chip').length === 2).catch(() => { throw new Error('새로 고친 뒤 캐릭터 단추가 사라짐'); });
+});
+
+await step('캐릭터: 그림을 볼 수 없는 엔진에는 생김새 설명을 붙여 보낸다 (모의 서버)', async () => {
+  await setTranslations({ 'X가 소파에서 Y를 안아 준다': 'X hugs Y on the sofa', 'X가 혼자 걷는다': 'Someone walks alone' });
+  await page.route(CLOUD_URL, cloudRoute);
+  await page.click('.tabs button[data-tab=image]');
+  await page.click('#tab-image .engine-chips [data-id="cloud"]');
+  await page.click('#tab-image .chips [data-id="anime"]');
+  // 캐릭터 단추를 누르면 @이름이 들어간다
+  await page.fill('#img-prompt', '');
+  await page.click('#img-cast .cast-chip[data-name="몽이"]');
+  assert((await page.inputValue('#img-prompt')) === '@몽이', '캐릭터 단추가 @이름을 넣지 않음: ' + (await page.inputValue('#img-prompt')));
+  await page.fill('#img-prompt', '@몽이가 소파에서 @달이를 안아 준다');
+  const note = await page.textContent('#img-cast-note');
+  assert(await page.isVisible('#img-cast-note') && note.includes('@몽이 · @달이') && note.includes('생김새 설명만'), '설명만 보낸다는 안내가 없음: ' + note);
+  let n = await cardCount('#img-results');
+  await page.click('#img-generate');
+  await waitCard(n);
+  // 번역하는 동안은 X·Y 로 자리를 지키고, 영어 이름과 생김새를 붙인다
+  assert((await page.evaluate(() => window.__lastTranslated)) === 'X가 소파에서 Y를 안아 준다', '번역기에 보낸 글이 예상과 다름');
+  const want = `Mongi hugs Dali on the sofa, anime style, vibrant colors, clean line art, studio quality illustration. Mongi is ${MONGI_EN}. Dali is ${DALI_EN}.`;
+  assert(sentPrompt() === want, '서버로 보낸 프롬프트가 예상과 다름: ' + sentPrompt());
+  assert((await page.textContent('#img-translated')).includes('보낸 프롬프트: Mongi hugs Dali'), '보낸 프롬프트를 화면에 보여 주지 않음');
+  let img = await newestAsset('image');
+  assert(img.meta.prompt === '@몽이가 소파에서 @달이를 안아 준다' && img.meta.castMode === 'describe' && img.meta.cast.join() === '몽이,달이' && img.meta.promptEn === want, '갤러리 기록이 예상과 다름: ' + JSON.stringify(img.meta));
+  // 번역이 이름 자리를 잃어버려도 장면에 누가 있는지는 알려 준다
+  n = await cardCount('#img-results');
+  await page.click('#tab-image .chips [data-id="none"]');
+  await page.fill('#img-prompt', '@몽이가 혼자 걷는다');
+  await page.click('#img-generate');
+  await waitCard(n);
+  assert(sentPrompt() === `Mongi in the scene: Someone walks alone. Mongi is ${MONGI_EN}.`, '이름을 잃은 번역을 바로잡지 않음: ' + sentPrompt());
+  // 번역을 꺼도 @이름은 영어 이름과 생김새로 바뀐다
+  await page.uncheck('#img-translate');
+  n = await cardCount('#img-results');
+  await page.fill('#img-prompt', '@달이 sleeping on a bed');
+  await page.click('#img-generate');
+  await waitCard(n);
+  assert(sentPrompt() === `Dali sleeping on a bed. Dali is ${DALI_EN}.`, '번역을 껐을 때 프롬프트가 예상과 다름: ' + sentPrompt());
+  await page.check('#img-translate');
+  // @이름이 없으면 안내를 숨긴다
+  await page.fill('#img-prompt', 'a red apple');
+  assert(await page.isHidden('#img-cast-note'), '@이름이 없는데 안내가 보임');
+  await page.unroute(CLOUD_URL);
+});
+
+let mongiRef;
+await step('캐릭터: 내 PC의 FLUX.2 klein 은 기준 그림을 함께 보내 생김새를 지킨다', async () => {
+  // 모델 준비 상태를 캐릭터 탭이 알려 준다
+  mock.state.klein = true;
+  mock.state.oldComfy = true;
+  await page.click('.tabs button[data-tab=ai]');
+  await page.click('#ai-connect');
+  await waitText('#ai-conn-chip', /연결됨/);
+  await page.click('.tabs button[data-tab=character]');
+  await waitText('#char-model-state', /ComfyUI가 오래돼/);
+  mock.state.oldComfy = false;
+  mock.state.klein = false;
+  await page.click('.tabs button[data-tab=ai]');
+  await page.click('#ai-connect');
+  await page.click('.tabs button[data-tab=character]');
+  await waitText('#char-model-state', /FLUX\.2 klein 파일이 없습니다: flux-2-klein-4b-fp8\.safetensors, qwen_3_4b\.safetensors, flux2-vae\.safetensors/);
+  mock.state.klein = true;
+  await page.click('.tabs button[data-tab=ai]');
+  await page.click('#ai-connect');
+  await page.click('.tabs button[data-tab=character]');
+  await waitText('#char-model-state', /FLUX\.2 klein 이 준비돼 있습니다/);
+  assert((await page.locator('#char-model .file-list li.ok').count()) === 3, '있는 모델 파일 표시가 예상과 다름');
+
+  // 이미지 탭: 모델 목록 맨 위에 FLUX.2 klein 이 생긴다
+  await page.click('.tabs button[data-tab=image]');
+  await page.click('#tab-image .engine-chips [data-id="comfy"]');
+  await page.waitForFunction(() => document.querySelector('#img-ckpt').options.length === 3);
+  assert((await page.locator('#img-ckpt option').first().getAttribute('value')) === '@flux2-klein', 'FLUX.2 klein 이 모델 목록 맨 위에 없음');
+  assert(await page.isVisible('#img-refsize'), '기준 그림 읽는 크기 고르기가 보이지 않음');
+  await page.selectOption('#img-ckpt', '@flux2-klein');
+
+  // 캐릭터 탭에서 기준 그림을 그려 저장한다 (글만으로 그리기)
+  await page.click('.tabs button[data-tab=character]');
+  assert((await page.textContent('#char-engine-note')).includes('내 PC (ComfyUI)'), '기준 그림을 그릴 엔진을 알려 주지 않음');
+  await page.click('#char-list .char-card[data-name="몽이"] [data-act="edit"]');
+  let jobs = mock.state.prompts.length;
+  await page.click('#char-draw');
+  await page.waitForFunction(() => !document.querySelector('#char-ref img').hidden, null, { timeout: 30000 });
+  assert(mock.state.prompts.length === jobs + 1, '기준 그림 작업을 한 번 보내지 않음');
+  let wf = lastJob();
+  const sheet = wf[nodeOf(wf, 'CFGGuider').inputs.positive[0]].inputs.text;
+  assert(sheet.startsWith(`${MONGI_EN}, full body character design`), '기준 그림 프롬프트가 예상과 다름: ' + sheet);
+  assert(!nodeOf(wf, 'ReferenceLatent') && !nodeOf(wf, 'LoadImage'), '기준 그림을 그릴 때는 참고 그림이 없어야 함');
+  const sched = nodeOf(wf, 'Flux2Scheduler').inputs;
+  assert(sched.steps === 4 && sched.width === 1024 && sched.height === 1024, '기준 그림 크기·횟수가 예상과 다름: ' + JSON.stringify(sched));
+  assert(nodeOf(wf, 'UNETLoader').inputs.unet_name === 'flux-2-klein-4b-fp8.safetensors' && nodeOf(wf, 'CLIPLoader').inputs.type === 'flux2' && nodeOf(wf, 'CLIPLoader').inputs.clip_name === 'qwen_3_4b.safetensors' && nodeOf(wf, 'VAELoader').inputs.vae_name === 'flux2-vae.safetensors', '모델 파일을 잘못 고름');
+  await page.click('#char-save');
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('smoothie:characters:v1')).find((c) => c.name === '몽이')?.refId);
+  mongiRef = (await chars()).find((c) => c.name === '몽이').refId;
+  await page.waitForSelector('#char-list .char-card[data-name="몽이"] img');
+  // 달이는 갤러리에 있던 그림을 기준 그림으로 고른다
+  await page.click('#char-list .char-card[data-name="달이"] [data-act="edit"]');
+  await page.click('#char-ref');
+  await page.click(`.picker .picker-tile[data-id="${imgB}"]`);
+  await page.waitForFunction(() => !document.querySelector('#char-ref img').hidden);
+  await page.click('#char-save');
+  await page.waitForFunction((id) => JSON.parse(localStorage.getItem('smoothie:characters:v1')).find((c) => c.name === '달이')?.refId === id, imgB);
+
+  // 「그리기」 → 이미지 탭 프롬프트에 들어간다
+  await page.click('#char-list .char-card[data-name="몽이"] [data-act="use"]');
+  assert(await page.isVisible('#tab-image') && (await page.inputValue('#img-prompt')).includes('@몽이'), '「그리기」가 프롬프트에 넣지 않음');
+  // 두 캐릭터가 함께 나오는 장면: 기준 그림 두 장을 올리고, 누가 몇 번째 그림인지 적어 보낸다
+  await page.selectOption('#img-refsize', '0.5');
+  await page.click('#tab-image .chips [data-id="none"]');
+  await page.click('#tab-image .chips [data-id="16:9"]');
+  await page.fill('#img-prompt', '@몽이가 소파에서 @달이를 안아 준다');
+  await waitText('#img-cast-note', /✔ @몽이 · @달이 — 기준 그림을 보고 그립니다/);
+  await page.fill('#img-seed', '77');
+  const ups = mock.state.uploads.length;
+  let n = await cardCount('#img-results');
+  await page.click('#img-generate');
+  await waitCard(n);
+  wf = lastJob();
+  const sent = mock.state.uploads.slice(ups);
+  assert(sent.length === 2 && sent.every((u) => /^smoothie-ref-[0-9a-f]{16}\.png$/.test(u.name)) && sent[0].name !== sent[1].name, '기준 그림 두 장을 올리지 않음: ' + sent.map((u) => u.name).join(' '));
+  const loads = Object.values(wf).filter((x) => x.class_type === 'LoadImage').map((x) => x.inputs.image);
+  assert(loads.join() === sent.map((u) => u.name).join(), '올린 그림과 워크플로의 그림 순서가 다름: ' + loads.join());
+  const guider = nodeOf(wf, 'CFGGuider').inputs;
+  // 참고 그림은 긍정·부정 양쪽에 두 장씩 차례로 이어진다
+  const chain = (start) => { const seen = []; let at = start; while (wf[at[0]].class_type === 'ReferenceLatent') { seen.push(wf[wf[wf[wf[at[0]].inputs.latent[0]].inputs.pixels[0]].inputs.image[0]].inputs.image); at = wf[at[0]].inputs.conditioning; } return { seen: seen.reverse(), end: wf[at[0]] }; };
+  const pos = chain(guider.positive);
+  const neg = chain(guider.negative);
+  assert(pos.seen.join() === loads.join() && neg.seen.join() === loads.join(), '참고 그림 연결이 예상과 다름: ' + pos.seen.join() + ' / ' + neg.seen.join());
+  assert(pos.end.class_type === 'CLIPTextEncode' && neg.end.class_type === 'ConditioningZeroOut' && guider.cfg === 1, '조건 연결이 예상과 다름');
+  const wantRef = `Mongi hugs Dali on the sofa. Mongi is the character in image 1 (${MONGI_EN}). Dali is the character in image 2 (${DALI_EN}). Keep every character exactly as in the reference image: same face, colors, fur or hair, outfit details and body proportions.`;
+  assert(pos.end.inputs.text === wantRef, '보낸 프롬프트가 예상과 다름: ' + pos.end.inputs.text);
+  const scales = Object.values(wf).filter((x) => x.class_type === 'ImageScaleToTotalPixels').map((x) => x.inputs.megapixels);
+  assert(scales.join() === '0.5,0.5', '기준 그림 읽는 크기가 고른 값과 다름: ' + scales.join());
+  const s2 = nodeOf(wf, 'Flux2Scheduler').inputs;
+  assert(s2.width === 1280 && s2.height === 720 && nodeOf(wf, 'RandomNoise').inputs.noise_seed === 77, '크기·시드가 예상과 다름');
+  let img = await newestAsset('image');
+  assert(img.meta.castMode === 'reference' && img.meta.cast.join() === '몽이,달이' && img.meta.engine === 'comfy' && img.meta.promptEn === wantRef, '갤러리 기록이 예상과 다름: ' + JSON.stringify(img.meta));
+  // 다시 그리면 같은 그림은 같은 이름으로 올라간다 (ComfyUI가 읽어 둔 것을 다시 쓴다)
+  n = await cardCount('#img-results');
+  await page.click('#img-generate');
+  await waitCard(n);
+  assert(mock.state.uploads.slice(-2).map((u) => u.name).join() === sent.map((u) => u.name).join(), '같은 기준 그림의 이름이 달라짐');
+  // 체크포인트 모델을 골라 두었어도, @캐릭터가 있으면 기준 그림을 볼 수 있는 모델로 그린다
+  await page.selectOption('#img-ckpt', 'toon-xl.safetensors');
+  n = await cardCount('#img-results');
+  await page.fill('#img-prompt', '@달이 sleeping on a bed');
+  await page.click('#img-generate');
+  await waitCard(n);
+  wf = lastJob();
+  assert(nodeOf(wf, 'UNETLoader') && !nodeOf(wf, 'CheckpointLoaderSimple') && Object.values(wf).filter((x) => x.class_type === 'LoadImage').length === 1, '@캐릭터가 있는데 기준 그림을 볼 수 없는 모델로 그림');
+  assert(wf[nodeOf(wf, 'CFGGuider').inputs.positive[0]].class_type === 'ReferenceLatent', '기준 그림을 연결하지 않음');
+  // 기준 그림을 갤러리에서 지우려 하면 알려 주고, 지우면 그 캐릭터는 설명만 쓴다
+  await page.click('.tabs button[data-tab=gallery]');
+  let asked = '';
+  page.once('dialog', (d) => { asked = d.message(); d.accept(); });
+  await page.locator(`#gallery-grid .card[data-id="${mongiRef}"] button[aria-label="삭제"]`).click();
+  await page.waitForFunction((id) => !document.querySelector(`#gallery-grid .card[data-id="${id}"]`), mongiRef);
+  assert(asked.includes('캐릭터 「몽이」의 기준 그림'), '기준 그림을 지운다는 것을 알려 주지 않음: ' + asked);
+  await page.click('.tabs button[data-tab=image]');
+  await page.selectOption('#img-ckpt', '@flux2-klein');
+  await page.fill('#img-prompt', '@몽이가 소파에서 @달이를 안아 준다');
+  n = await cardCount('#img-results');
+  await page.click('#img-generate');
+  await waitCard(n);
+  wf = lastJob();
+  const text = nodeOf(wf, 'CLIPTextEncode').inputs.text;
+  assert(Object.values(wf).filter((x) => x.class_type === 'LoadImage').length === 1, '지워진 기준 그림을 보내려 함');
+  assert(text.includes(`Mongi is ${MONGI_EN}. Dali is the character in image 1 (${DALI_EN}). Keep the character exactly`), '기준 그림이 없는 캐릭터의 프롬프트가 예상과 다름: ' + text);
+  await page.click('#tab-image .engine-chips [data-id="cloud"]');
+});
+
+await step('AI 영상: @캐릭터를 쓰면 기준 그림으로 첫 장면을 그려서 시작한다', async () => {
+  await setTranslations({ 'X가 손을 흔든다': 'X waves a hand' });
+  mock.state.models = true;
+  await page.click('.tabs button[data-tab=ai]');
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => document.querySelectorAll('#ai-models li.ok').length === 3);
+  await page.click('#ai-mode [data-id="wan"]');
+  if (await page.isVisible('#ai-start-clear')) await page.click('#ai-start-clear');
+  await page.waitForFunction(() => document.querySelector('#ai-start img').hidden);
+  // 캐릭터 단추가 프롬프트에 @이름을 넣는다
+  await page.fill('#ai-prompt', '');
+  await page.click('#ai-cast .cast-chip[data-name="달이"]');
+  assert((await page.inputValue('#ai-prompt')) === '@달이', 'AI 영상 탭의 캐릭터 단추가 @이름을 넣지 않음');
+  await page.fill('#ai-prompt', '@달이가 손을 흔든다');
+  await page.click('#ai-size [data-id="land-s"]');
+  await page.fill('#ai-seed', '909');
+  const jobs = mock.state.prompts.length;
+  const n = await cardCount('#ai-results');
+  await page.click('#ai-go');
+  await page.waitForFunction((n) => document.querySelectorAll('#ai-results .card:not(.card-skeleton)').length === n + 1, n, { timeout: 40000 });
+  await aiIdle();
+  const [first, second] = mock.state.prompts.slice(jobs).map((p) => p.workflow);
+  assert(mock.state.prompts.length === jobs + 2, `작업을 두 번(첫 장면 그림 → 영상) 보내야 함: ${mock.state.prompts.length - jobs}번`);
+  // ① 기준 그림을 보고, 영상과 같은 크기로 첫 장면을 그린다
+  const sched = nodeOf(first, 'Flux2Scheduler').inputs;
+  const vsize = nodeOf(second, 'Wan22ImageToVideoLatent').inputs;
+  assert(nodeOf(first, 'ReferenceLatent') && sched.width === vsize.width && sched.height === vsize.height, `첫 장면 크기가 영상과 다름: ${sched.width}×${sched.height} vs ${vsize.width}×${vsize.height}`);
+  const firstText = Object.values(first).find((x) => x.class_type === 'CLIPTextEncode').inputs.text;
+  assert(firstText.startsWith('Dali waves a hand. Dali is the character in image 1'), '첫 장면 프롬프트가 예상과 다름: ' + firstText);
+  // ② 그 그림을 시작 이미지로 영상을 만든다. 영상 프롬프트에는 생김새 설명을 붙인다
+  assert(!(await page.locator('#ai-start img').evaluate((i) => i.hidden)), '그린 첫 장면을 시작 이미지 칸에 넣지 않음');
+  const frame = await newestAsset('image');
+  assert(frame.meta.note === 'AI 영상 첫 장면' && frame.meta.castMode === 'reference', '첫 장면이 갤러리에 예상대로 남지 않음: ' + JSON.stringify(frame.meta));
+  assert(nodeOf(second, 'LoadImage').inputs.image === mock.state.uploads.at(-1).name && mock.state.uploads.at(-1).name === `smoothie-${frame.id}.png`, '첫 장면을 영상의 시작 이미지로 보내지 않음');
+  const ks = nodeOf(second, 'KSampler').inputs;
+  assert(second[ks.positive[0]].inputs.text === `Dali waves a hand. Dali is ${DALI_EN}.`, '영상 프롬프트가 예상과 다름: ' + second[ks.positive[0]].inputs.text);
+  const vid = await newestAsset('video');
+  assert(vid.meta.cast.join() === '달이' && vid.meta.startFrom === frame.id && vid.meta.prompt === '@달이가 손을 흔든다', '영상 기록이 예상과 다름: ' + JSON.stringify(vid.meta));
+  // 기준 그림을 볼 모델이 없으면: 알려 주고 설명만으로 만든다
+  mock.state.klein = false;
+  await page.click('#ai-connect');
+  await waitText('#ai-conn-chip', /연결됨/);
+  await page.click('#ai-start-clear');
+  const jobs2 = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitToast(/생김새 설명만으로 만듭니다/);
+  await aiIdle();
+  assert(mock.state.prompts.length === jobs2 + 1 && !nodeOf(lastJob(), 'LoadImage'), '기준 그림 모델이 없을 때의 흐름이 예상과 다름');
+});
+
 if (REAL_COMFY) {
   await step('[내 PC] 진짜 ComfyUI에 연결해 그림 한 장을 영상으로 돌려받는다', async () => {
     await page.click('.tabs button[data-tab=ai]');
@@ -626,6 +968,41 @@ if (REAL_COMFY) {
     console.log(`    → ${await aiText('#ai-conn-chip')} · ${await aiText('#ai-conn-status')}`);
     await page.click('#ai-test');
     await waitText('#ai-status', /연결 시험 성공! 내 PC가 만든 320×192 · 1\.0초 영상을 받았습니다/, 120000);
+    await page.fill('#ai-url', mock.url);
+  });
+
+  // 진짜 ComfyUI에 FLUX.2 klein 파일이 있을 때만 넣는 단계 (없으면 단계 자체를 만들지 않는다 — 통과한 것처럼 세지 않으려고)
+  const realUnets = await fetch(`${REAL_COMFY}/object_info/UNETLoader`).then((r) => r.json()).then((j) => j.UNETLoader?.input?.required?.unet_name).catch(() => null);
+  const realHasKlein = JSON.stringify(realUnets || '').includes('klein');
+  if (!realHasKlein) console.log('  (이 ComfyUI에는 FLUX.2 klein 파일이 없어 캐릭터 실물 점검 단계를 넣지 않음)');
+  else await step('[내 PC] 진짜 FLUX.2 klein 이 캐릭터 기준 그림을 보고 그림을 그려 온다', async () => {
+    await page.fill('#ai-url', REAL_COMFY);
+    await page.click('#ai-connect');
+    await waitText('#ai-conn-chip', /연결됨/, 30000);
+    const t0 = Date.now();
+    // 그래픽 카드 없이도 끝나도록 작게(512×512, 기준 그림은 작게 읽기) 그린다
+    const r = await page.evaluate(async () => {
+      const { saveComfySettings, loadComfySettings } = await import('./src/engines/comfy.js');
+      const { generateImage } = await import('./src/ui/image-tab.js');
+      const before = loadComfySettings().refMegapixels;
+      saveComfySettings({ refMegapixels: 0.25 });
+      try {
+        const a = await generateImage({ prompt: '@달이 standing in a sunny park', styleId: 'none', engineId: 'comfy', width: 512, height: 512, seed: 5 });
+        const bmp = await createImageBitmap(a.blob);
+        const c = new OffscreenCanvas(64, 64);
+        const x = c.getContext('2d');
+        x.drawImage(bmp, 0, 0, 64, 64);
+        const d = x.getImageData(0, 0, 64, 64).data;
+        let min = 255; let max = 0;
+        for (let i = 0; i < d.length; i += 4) { const v = (d[i] + d[i + 1] + d[i + 2]) / 3; min = Math.min(min, v); max = Math.max(max, v); }
+        return { w: a.width, h: a.height, meta: a.meta, range: max - min };
+      } finally {
+        saveComfySettings({ refMegapixels: before });
+      }
+    });
+    console.log(`    → ${r.w}×${r.h} · ${Math.round((Date.now() - t0) / 1000)}초 · ${r.meta.promptEn}`);
+    assert(r.w === 512 && r.h === 512 && r.meta.castMode === 'reference' && r.meta.engine === 'comfy', '결과가 예상과 다름: ' + JSON.stringify(r.meta));
+    assert(r.range > 40, `그림이 한 가지 색에 가까움 (밝기 차이 ${r.range})`);
     await page.fill('#ai-url', mock.url);
   });
 }
@@ -647,6 +1024,20 @@ if (ONLINE) {
     assert(/cat/i.test(r.text) && /moon/i.test(r.text), '번역에 핵심 낱말(cat, moon)이 없음: ' + r.text);
     assert(r.text.includes('watercolor painting') && r.text.includes('cinematic lighting'), '사전 낱말·영어 부분이 그대로 남지 않음: ' + r.text);
     assert(!/[\u3131-\u318E\uAC00-\uD7A3]/.test(r.text), '번역 결과에 한국어가 남아 있음: ' + r.text);
+  });
+
+  await step('[온라인] 캐릭터 이름은 실제 번역 모델을 거쳐도 프롬프트에 남는다', async () => {
+    const r = await page.evaluate(async () => {
+      window.Translator = undefined; // 브라우저에서 도는 번역 모델만으로
+      const c = await import('./src/lib/characters.js');
+      const built = await c.castPrompt('@몽이와 @달이가 공원에서 함께 달리기를 한다');
+      return { prompt: built.prompt, via: built.translation?.via, cast: built.cast.map((x) => x.nameEn) };
+    });
+    console.log(`    → ${r.via}: ${r.prompt}`);
+    const scene = r.prompt.split('. Mongi is ')[0];
+    assert(r.via === 'model', `번역 모델을 쓰지 않음 (${r.via})`);
+    assert(/\bMongi\b/.test(scene) && /\bDali\b/.test(scene), '장면 설명에 캐릭터 이름이 남지 않음: ' + scene);
+    assert(!/[\u3131-\u318E\uAC00-\uD7A3]/.test(r.prompt) && !/\b[XY]\b/.test(scene), '번역 뒤에 한국어나 자리표(X·Y)가 남음: ' + r.prompt);
   });
 
   await step('[온라인] AI 확대가 실제로 이미지를 2배로 키운다', async () => {

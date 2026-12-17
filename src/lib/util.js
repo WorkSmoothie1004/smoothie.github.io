@@ -99,6 +99,27 @@ export async function makeThumb(source, maxSide = 360) {
 }
 
 /**
+ * 영상이 t(초) 시각의 장면을 그릴 수 있게 올릴 때까지 기다린다. 찾아가기(currentTime 을 바꾸기) "전에" 불러 두고, 'seeked' 뒤에 기다린다.
+ * 'loadeddata'·'seeked' 가 왔어도 그려지는 장면이 아직 옛 것일 때가 있어서다 — 바쁜 PC에서 드물게, 이어 만들기의 이음 장면이
+ * 영상의 첫 장면으로 찍힌 적이 있다. 알림(requestVideoFrameCallback)을 주지 않는 브라우저이거나 제때 오지 않으면 그대로 넘어간다.
+ * 같은 시각으로 다시 찾아가면 브라우저가 장면을 새로 올리지 않아 알림도 오지 않는다(끝까지 기다렸다 넘어간다).
+ */
+export function frameShown(video, t, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    if (typeof video.requestVideoFrameCallback !== 'function') { resolve(); return; }
+    let done = false;
+    const finish = () => { done = true; clearTimeout(timer); resolve(); };
+    const timer = setTimeout(finish, timeoutMs);
+    const check = (_now, meta) => {
+      if (done) return;
+      if (Math.abs(meta.mediaTime - t) <= 0.25) finish();
+      else video.requestVideoFrameCallback(check);
+    };
+    video.requestVideoFrameCallback(check);
+  });
+}
+
+/**
  * 영상 Blob에서 한 장면을 캔버스로 꺼낸다. at: 'first'(첫 장면) | 'last'(마지막 장면)
  * @returns {Promise<{canvas:HTMLCanvasElement,width:number,height:number,duration:number}>}
  */
@@ -113,6 +134,7 @@ export async function videoFrame(blob, at = 'first') {
     v.addEventListener('error', () => reject(new Error('이 브라우저가 영상을 읽지 못했습니다')), { once: true });
   });
   try {
+    let shown = frameShown(v, 0);
     const loaded = once('loadeddata');
     v.src = url;
     await loaded;
@@ -125,10 +147,12 @@ export async function videoFrame(blob, at = 'first') {
     const duration = Number.isFinite(v.duration) ? v.duration : 0;
     const target = at === 'last' ? Math.max(0, duration - 0.02) : 0;
     if (Math.abs(v.currentTime - target) > 0.001) {
+      shown = frameShown(v, target);
       const s = once('seeked');
       v.currentTime = target;
       await s;
     }
+    await shown;
     const canvas = document.createElement('canvas');
     canvas.width = v.videoWidth;
     canvas.height = v.videoHeight;

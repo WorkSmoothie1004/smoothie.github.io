@@ -2,7 +2,7 @@
 // 깊이는 먼저 간이 깊이로 바로 보여 주고, AI 깊이가 계산되면 교체한다.
 // 영상 클립은 <video> 를 하나씩 들고 있다가, 필요한 시각의 장면을 텍스처로 다시 올린다(깊이는 평평하게).
 import { getAsset, getDepth, putDepth } from '../lib/db.js';
-import { blobToBitmap, bus } from '../lib/util.js';
+import { blobToBitmap, bus, frameShown } from '../lib/util.js';
 import { estimateDepthAI, heuristicDepth } from '../engines/depth.js';
 import { videoLayersOf } from './timeline.js';
 
@@ -13,6 +13,8 @@ const FLAT_DEPTH = { width: 2, height: 2, data: new Uint8Array(4).fill(128), foc
 // 미리보기에서 영상이 타임라인과 이만큼(초) 넘게 어긋나면 다시 맞춘다
 const PREVIEW_DRIFT = 0.25;
 const SEEK_TIMEOUT = 8000;
+// 찾아간 시각의 장면이 올라왔다는 알림을 이만큼(ms)까지 기다린다 (알림이 없으면 그대로 그린다)
+const FRAME_TIMEOUT = 500;
 
 const waitEvent = (target, ev, timeoutMs) =>
   new Promise((resolve, reject) => {
@@ -103,7 +105,7 @@ export class SourceManager {
       throw e;
     }
     this.renderer.setSource(id, v, FLAT_DEPTH);
-    this.videos.set(id, { el: v, url, duration: Number.isFinite(v.duration) ? v.duration : 0, shown: v.currentTime, want: null });
+    this.videos.set(id, { el: v, url, duration: Number.isFinite(v.duration) ? v.duration : 0, shown: v.currentTime, want: null, exact: null });
     this.depthSource.set(id, 'clip');
     bus.emit('source:ready', id);
   }
@@ -120,15 +122,30 @@ export class SourceManager {
       if (!v.paused) v.pause();
       // 맨 끝 시각은 브라우저에 따라 빈 장면이 나오므로 조금 앞에서 멈춘다. 장면 경계에 딱 걸치지 않게 살짝 뒤로 민다.
       const t = Math.min(Math.max(0, videoTime + 0.001), Math.max(0, rec.duration - 0.02));
-      if (Math.abs(v.currentTime - t) > 0.0005 || v.seeking) {
+      const moved = Math.abs(v.currentTime - t) > 0.0005;
+      // rec.exact: 그 시각의 장면이 올라온 것까지 확인하고 텍스처에 올린 시각. 미리보기가 영상을 건드리면 지워진다.
+      if (moved || v.seeking || rec.exact !== t) {
+        if (!moved && !v.seeking) {
+          // 이미 그 시각에 와 있지만 장면이 올라왔는지는 확인된 적이 없다. 같은 시각으로 다시 찾아가면 브라우저가 장면을
+          // 새로 올리지 않으므로, 살짝 비켰다가 돌아온다.
+          const aside = waitEvent(v, 'seeked', SEEK_TIMEOUT);
+          v.currentTime = t > 0.05 ? t - 0.05 : t + 0.05;
+          await aside;
+        }
+        // 'seeked' 만 믿고 바로 올리면 바쁜 PC에서 드물게 옛 장면이 찍힌다. 새 장면이 올라왔다는 알림까지 기다린다.
+        const shown = frameShown(v, t, FRAME_TIMEOUT);
         const s = waitEvent(v, 'seeked', SEEK_TIMEOUT);
         v.currentTime = t;
         await s;
         // 미리보기가 걸어 둔 찾아가기가 먼저 끝났다고 알려 온 경우를 대비해, 정말 도착했는지 한 번 더 본다
         if (v.seeking) await waitEvent(v, 'seeked', SEEK_TIMEOUT);
+        await shown;
       }
       rec.want = null;
-      if (this.renderer.updateSource(src, v)) rec.shown = t;
+      if (this.renderer.updateSource(src, v)) {
+        rec.shown = t;
+        rec.exact = t;
+      }
     }
   }
 
@@ -145,6 +162,7 @@ export class SourceManager {
       const v = rec.el;
       const t = Math.min(Math.max(0, videoTime), Math.max(0, rec.duration - 0.02));
       if (playing) {
+        rec.exact = null;
         if (v.paused || Math.abs(v.currentTime - t) > PREVIEW_DRIFT) {
           v.currentTime = t;
           v.play().catch(() => {});
@@ -154,12 +172,20 @@ export class SourceManager {
         if (!v.paused) v.pause();
         if (rec.want !== t && Math.abs(rec.shown - t) > 0.004) {
           rec.want = t;
+          rec.exact = null;
+          const shown = frameShown(v, t, FRAME_TIMEOUT);
           const onSeeked = () => {
             if (rec.want !== t) return; // 그 사이 다른 시각을 찾기 시작했다
             if (v.seeking) return void v.addEventListener('seeked', onSeeked, { once: true }); // 앞선 찾아가기가 끝난 신호였다. 이번 것을 더 기다린다
             rec.want = null;
             if (this.renderer.updateSource(src, v)) rec.shown = t;
             bus.emit('source:ready', src);
+            // 방금 올린 것이 옛 장면이었을 수 있다. 새 장면이 올라왔다는 알림이 오면 한 번 더 올린다.
+            shown.then(() => {
+              if (rec.want !== null || v.seeking || !v.paused || Math.abs(v.currentTime - t) > 0.0005 || !this.videos.has(src)) return;
+              if (this.renderer.updateSource(src, v)) rec.shown = t;
+              bus.emit('source:ready', src);
+            });
           };
           v.addEventListener('seeked', onSeeked, { once: true });
           v.currentTime = t;

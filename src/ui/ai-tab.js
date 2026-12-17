@@ -16,6 +16,8 @@ import { assetCard, pickImage, addClipToScene } from './cards.js';
 import { translationNote, generateImage, castChips } from './image-tab.js';
 
 const COMFY_HOME = 'https://github.com/comfyanonymous/ComfyUI';
+// 윈도우 설치 도구(tools/windows)는 앱 파일과 함께 있어야 해서 저장소를 통째로 받게 한다.
+const REPO_ZIP = 'https://github.com/WorkSmoothie1004/smoothie.github.io/archive/refs/heads/main.zip';
 
 /** 영상 결과를 갤러리에 넣는다. 첫 장면을 썸네일로 쓴다. */
 async function saveVideoResult(blob, filename, meta) {
@@ -90,6 +92,10 @@ export function initAiTab(root) {
     'details',
     { class: 'guide', id: 'ai-guide' },
     el('summary', {}, '처음이라면: 내 PC 준비하는 법'),
+    el('p', { class: 'hint', id: 'ai-guide-win' },
+      el('strong', {}, '윈도우라면 한 번에: '),
+      el('a', { href: REPO_ZIP, target: '_blank', rel: 'noopener' }, '이 앱의 파일 묶음(ZIP)'),
+      '을 받아 풀고 ', el('code', {}, 'tools\\windows\\install.bat'), ' 을 두 번 누르면, 그래픽 카드를 확인한 뒤 ComfyUI·모델 파일·이 앱을 내 PC에 깔고 켜는 파일까지 만들어 줍니다. 아래 순서를 손으로 하지 않아도 됩니다.'),
     el(
       'ol',
       { class: 'steps' },

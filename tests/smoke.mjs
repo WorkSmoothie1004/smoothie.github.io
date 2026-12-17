@@ -7,7 +7,9 @@
 import { startServer } from './server.mjs';
 import { startMockComfy } from './mock-comfy.mjs';
 import { createRequire } from 'node:module';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,6 +19,7 @@ const { chromium } = require('playwright');
 const ONLINE = process.argv.includes('--online');
 const REAL_COMFY = process.argv.find((a) => a.startsWith('--comfy='))?.slice('--comfy='.length) || '';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'smoothie-test-'));
+const ROOT = path.resolve(import.meta.dirname, '..');
 
 const results = [];
 const failedRequests = []; // 점검이 멈췄을 때 까닭을 찾는 데 쓴다
@@ -1237,6 +1240,149 @@ await step('AI 영상: 길게 만들기는 끝 장면에서 이어 만들어 씬
   await aiIdle();
   assert((await shotsNow()).length === 3, '취소했는데 씬빌더가 바뀜');
   await page.click('#ai-parts [data-id="1"]');
+});
+
+await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱을 복사해 켜는 파일을 만든다', async () => {
+  const win = path.join(ROOT, 'tools', 'windows');
+  const py = (args, opts = {}) => spawnSync('python3', args, { encoding: 'utf8', timeout: 120000, ...opts });
+  assert(py(['--version']).status === 0, '이 점검에는 python3 이 필요합니다');
+
+  // ① 설치 파일의 꼴. 윈도우에서 직접 돌려 보지 못하므로 깨지기 쉬운 곳을 여기서 지킨다.
+  const bat = fs.readFileSync(path.join(win, 'install.bat')).toString('latin1');
+  assert(!/[^\x00-\x7f]/.test(bat), 'install.bat 에 영문이 아닌 글자가 있음 (명령 창에서 깨진다)');
+  assert(bat.includes('\r\n') && !/(^|[^\r])\n/.test(bat), 'install.bat 줄 끝이 CRLF 가 아님');
+  assert(bat.includes('-ExecutionPolicy Bypass -File "%~dp0install.ps1" %*'), 'install.bat 이 install.ps1 을 부르지 않음');
+  const psRaw = fs.readFileSync(path.join(win, 'install.ps1'));
+  assert(psRaw[0] === 0xef && psRaw[1] === 0xbb && psRaw[2] === 0xbf, 'install.ps1 에 BOM 이 없음 (윈도우 기본 PowerShell 이 한글을 깨뜨린다)');
+  const ps = psRaw.toString('utf8').slice(1);
+  assert(!/(^|[^\r])\n/.test(ps), 'install.ps1 줄 끝이 CRLF 가 아님');
+  // 글과 주석을 걷어 낸 코드만 놓고: 괄호 짝이 맞고, 옛 PowerShell(5.1)이 모르는 문법이 없어야 한다
+  const code = ps.split('\r\n').map((l) => l.replace(/'[^']*'/g, "''").replace(/"[^"]*"/g, '""').replace(/#.*$/, '')).join('\n');
+  for (const [open, close] of [['{', '}'], ['(', ')'], ['[', ']']]) assert(code.split(open).length === code.split(close).length, `install.ps1 의 ${open} ${close} 짝이 맞지 않음`);
+  for (const bad of ['??', '?.', '&&', '||']) assert(!code.includes(bad), `install.ps1 에 PowerShell 5.1 이 모르는 문법: ${bad}`);
+  for (const name of ['nvidia', 'nvidia_cu126', 'amd', 'intel']) assert(ps.includes(`ComfyUI_windows_portable_${name}.7z`), `install.ps1 에 ${name} 묶음판 이름이 없음`);
+
+  // 그래픽 카드 이름을 가리는 식(.NET 정규식, 여기 쓴 범위에서는 JS 와 같다)을 꺼내 표본 이름으로 맞춰 본다
+  const body1 = ps.slice(ps.indexOf('function Get-GpuKindOfName'), ps.indexOf('function Get-GpuKind('));
+  const [anyNvidia, oldNvidia, amd, amdBuiltIn, arc] = [...body1.matchAll(/-(?:not)?match '([^']+)'/g)].map((m) => new RegExp(m[1], 'i'));
+  assert(arc && [...body1.matchAll(/-(?:not)?match '/g)].length === 5, 'install.ps1 의 그래픽 카드 가리는 식이 5개가 아님 (점검도 함께 고칠 것)');
+  const kindOf = (n) => (anyNvidia.test(n) ? (oldNvidia.test(n) ? 'nvidia_cu126' : 'nvidia') : amd.test(n) && !amdBuiltIn.test(n) ? 'amd' : arc.test(n) ? 'intel' : 'cpu');
+  const gpus = {
+    'NVIDIA GeForce RTX 4070': 'nvidia', 'NVIDIA GeForce RTX 3060 Laptop GPU': 'nvidia', 'NVIDIA GeForce GTX 1660 SUPER': 'nvidia', 'NVIDIA GeForce GTX 1650': 'nvidia', 'NVIDIA GeForce MX450': 'nvidia', 'NVIDIA RTX A2000': 'nvidia',
+    'NVIDIA GeForce GTX 1060 6GB': 'nvidia_cu126', 'NVIDIA GeForce GTX 1080 Ti': 'nvidia_cu126', 'NVIDIA GeForce GTX 970': 'nvidia_cu126', 'NVIDIA GeForce GTX 750 Ti': 'nvidia_cu126', 'NVIDIA GeForce GT 1030': 'nvidia_cu126', 'NVIDIA GeForce MX150': 'nvidia_cu126', 'NVIDIA Quadro P2000': 'nvidia_cu126',
+    'AMD Radeon RX 6700 XT': 'amd', 'Radeon (TM) RX 480 Graphics': 'amd', 'AMD Radeon(TM) RX 7600': 'amd',
+    'AMD Radeon(TM) Graphics': 'cpu', 'AMD Radeon(TM) RX Vega 11 Graphics': 'cpu', 'AMD Radeon(TM) Vega 8 Graphics': 'cpu',
+    'Intel(R) Arc(TM) A770 Graphics': 'intel', 'Intel(R) Arc(TM) B580 Graphics': 'intel',
+    'Intel(R) Arc(TM) Graphics': 'cpu', 'Intel(R) UHD Graphics 630': 'cpu', 'Intel(R) Iris(R) Xe Graphics': 'cpu', 'Microsoft Basic Display Adapter': 'cpu',
+  };
+  for (const [name, want] of Object.entries(gpus)) assert(kindOf(name) === want, `그래픽 카드 "${name}" 을 ${kindOf(name)} 로 봄 (${want} 여야 함)`);
+
+  // ② 설치 도구가 받는 모델이 앱이 찾는 모델과 같아야 한다 (이름·넣을 자리·주소)
+  const listed = JSON.parse(py([path.join(win, 'setup.py'), '--print-models']).stdout);
+  const inApp = await page.evaluate(async () => { const m = await import('./src/engines/comfy-workflows.js'); return { video: m.WAN_FILES, image: m.KLEIN_FILES }; });
+  for (const group of ['video', 'image']) {
+    assert(listed[group].length === inApp[group].length, `${group} 모델 개수가 앱과 다름`);
+    for (const f of inApp[group]) {
+      const m = listed[group].find((x) => x.file === f.file);
+      assert(m && `models/${m.folder}` === f.folder && m.url === f.url, `설치 도구의 ${f.file} 이 앱과 다름`);
+      assert(m.size > 1e8 && /^[0-9a-f]{64}$/.test(m.sha256), `${f.file} 의 크기·해시가 없음`);
+    }
+  }
+
+  // ③ 가짜 모델 서버: 처음엔 3분의 1만 주고 끊는다. 다시 물으면 이어서 준다.
+  const body = crypto.randomBytes(300000);
+  const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+  const asked = [];
+  const models = http.createServer((req, res) => {
+    asked.push(req.headers.range || 'whole');
+    const from = Number(/bytes=(\d+)-/.exec(req.headers.range || '')?.[1] || 0);
+    if (!req.headers.range && asked.filter((r) => r === 'whole').length === 1) {
+      res.writeHead(200, { 'content-length': body.length });
+      res.write(body.subarray(0, 100000), () => res.destroy());
+      return;
+    }
+    res.writeHead(from ? 206 : 200, { 'content-length': body.length - from, ...(from ? { 'content-range': `bytes ${from}-${body.length - 1}/${body.length}` } : {}) });
+    res.end(body.subarray(from));
+  });
+  await new Promise((r) => models.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${models.address().port}`;
+  const dir = path.join(TMP, 'win-install');
+  const comfy = path.join(dir, 'ComfyUI_windows_portable', 'ComfyUI');
+  fs.mkdirSync(path.join(comfy, 'models'), { recursive: true });
+  fs.writeFileSync(path.join(comfy, 'main.py'), '');
+  const catalog = path.join(TMP, 'models.json');
+  fs.writeFileSync(catalog, JSON.stringify({
+    video: [{ file: 'fake-video.safetensors', folder: 'diffusion_models', size: body.length, sha256: sha(body), url: `${base}/a` }],
+    image: [{ file: 'broken.safetensors', folder: 'vae', size: body.length, sha256: '0'.repeat(64), url: `${base}/b` }],
+  }));
+  const setup = (...extra) => new Promise((resolve) => { // 가짜 서버가 이 프로세스 안에 있어 동기 실행은 쓸 수 없다
+    const child = spawn('python3', [path.join(win, 'setup.py'), '--dir', dir, '--app', ROOT, '--models-json', catalog, '--no-desktop', '--no-gpu-check', ...extra], { env: { ...process.env, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' } });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    child.on('close', (status) => resolve({ status, out }));
+  });
+  let model;
+  try {
+    const ok = await setup('--models', 'video', '--gpu', 'nvidia');
+    assert(ok.status === 0, `설치 단계가 실패함: ${ok.out.slice(-300)}`);
+    model = path.join(comfy, 'models', 'diffusion_models', 'fake-video.safetensors');
+    assert(fs.existsSync(model) && fs.readFileSync(model).equals(body), '받은 모델이 원본과 다름');
+    assert(asked.includes('bytes=100000-'), `끊긴 데서부터 이어 받지 않음 (요청: ${asked.join(', ')})`);
+    assert(!fs.existsSync(model + '.part'), '받다 만 조각 파일이 남음');
+    // 다시 실행하면 이미 있는 파일은 다시 받지 않는다
+    const before = asked.length;
+    const again = await setup('--models', 'video', '--gpu', 'cpu');
+    assert(again.status === 0 && asked.length === before && again.out.includes('이미 있음'), '이미 받은 모델을 또 받음');
+    // 해시가 다른 파일은 버리고 실패로 끝낸다
+    const bad = await setup('--models', 'image', '--gpu', 'nvidia');
+    assert(bad.status === 1 && bad.out.includes('원본과 다릅니다'), `깨진 파일을 받아들임: ${bad.out.slice(-200)}`);
+    assert(fs.readdirSync(path.join(comfy, 'models', 'vae')).length === 0, '깨진 파일이 남아 있음');
+  } finally {
+    models.close();
+  }
+
+  // ④ 켜는 파일: 그래픽 카드가 없을 때(위에서 마지막으로 성공한 실행)는 --cpu 가 붙는다
+  const launcher = fs.readFileSync(path.join(dir, 'Smoothie-Start.bat'), 'utf8');
+  assert(!/(^|[^\r])\n/.test(launcher), '켜는 파일의 줄 끝이 CRLF 가 아님');
+  const commands = launcher.split('\r\n').filter((l) => !l.startsWith('echo'));
+  assert(!commands.some((l) => /[^\x00-\x7f]/.test(l)), '켜는 파일의 명령 줄에 영문이 아닌 글자가 있음');
+  const main = commands.find((l) => l.includes('ComfyUI\\main.py'));
+  assert(main && main.includes('python_embeded\\python.exe') && main.includes('--disable-auto-launch') && main.endsWith('--enable-cors-header http://127.0.0.1:8790 --cpu'), `ComfyUI 실행 줄이 이상함: ${main}`);
+  assert(commands.some((l) => l.includes('app\\serve.py" 8790')) && commands.includes('start "" "http://127.0.0.1:8790/"'), '앱을 띄우는 줄이 없음');
+
+  // ⑤ 복사된 앱을 설치 도구의 서버로 띄워 실제로 연다
+  const app = path.join(dir, 'app');
+  for (const f of ['index.html', 'src/main.js', 'assets/app.css', 'vendor/mp4-muxer.mjs', 'serve.py']) assert(fs.existsSync(path.join(app, f)), `앱 파일이 복사되지 않음: ${f}`);
+  const served = spawn('python3', [path.join(app, 'serve.py'), '0']);
+  const page2 = await ctx.newPage();
+  try {
+    const appUrl = await new Promise((resolve, reject) => {
+      let out = '';
+      served.stdout.on('data', (d) => { out += d; const m = /http:\/\/127\.0\.0\.1:\d+\//.exec(out); if (m) resolve(m[0]); });
+      served.on('exit', () => reject(new Error(`앱 서버가 꺼짐: ${out}`)));
+      setTimeout(() => reject(new Error('앱 서버가 켜지지 않음')), 10000);
+    });
+    const head = async (p) => { const r = await fetch(appUrl + p); await r.arrayBuffer(); return `${r.status} ${r.headers.get('content-type')}`; };
+    assert((await head('src/main.js')).startsWith('200 text/javascript'), `.js 의 형식이 틀림: ${await head('src/main.js')}`);
+    assert((await head('vendor/mp4-muxer.mjs')).startsWith('200 text/javascript'), '.mjs 의 형식이 틀림');
+    assert((await head('vendor/')).startsWith('404') && (await head('serve.py')).startsWith('404'), '폴더 목록이나 서버 파일이 그대로 보임');
+    const pageErrors = [];
+    page2.on('pageerror', (e) => pageErrors.push(e.message));
+    await page2.route((u) => !/^http:\/\/127\.0\.0\.1/.test(u.href), (r) => r.abort());
+    await page2.goto(appUrl);
+    await page2.waitForFunction(() => window.__smoothie?.VERSION, null, { timeout: 20000 });
+    assert(await page2.evaluate(() => window.__smoothie.VERSION) === await page.evaluate(() => window.__smoothie.VERSION), '복사된 앱의 버전이 다름');
+    assert(!pageErrors.length, `복사된 앱에서 오류: ${pageErrors.join(' | ')}`);
+  } finally {
+    await page2.close();
+    served.kill();
+  }
+
+  // ⑥ 앱 안 안내에 설치 파일 소개가 있다
+  await page.click('.tabs button[data-tab=ai]');
+  assert((await page.textContent('#ai-guide-win')).includes('tools\\windows\\install.bat'), '「처음이라면」에 윈도우 설치 파일 안내가 없음');
+  assert((await page.getAttribute('#ai-guide-win a', 'href')).endsWith('/archive/refs/heads/main.zip'), '파일 묶음 주소가 이상함');
 });
 
 if (REAL_COMFY) {

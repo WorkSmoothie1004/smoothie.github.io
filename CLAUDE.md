@@ -53,9 +53,11 @@ npm start            # http://127.0.0.1:8080
 - 점검이 멈추면 그때 화면에 떠 있던 안내와 실패한 요청이 함께 찍힌다.
 - 진짜 ComfyUI로 볼 때는 `python main.py --cpu --enable-cors-header http://127.0.0.1:8080`으로 켜고 `npm run test:comfy`. 모델 없이도 "연결 시험" 워크플로(LoadImage → RepeatImageBatch → CreateVideo → SaveVideo)는 돈다. FLUX.2 klein 파일이 있으면 캐릭터 실물 점검 단계가 하나 더 돈다(CPU로 3분쯤).
 - 개발 환경은 그래픽 카드가 없고 메모리 15GB를 모든 작업이 함께 쓴다. FLUX.2 klein(약 12GB)은 CPU로 돈다(512px 2분 30초). 큰 모델을 한도 없이 돌리다 메모리가 다 차면 개발 환경이 통째로 다시 켜진다. **큰 모델은 메모리 한도를 건 칸(cgroup) 안에서 돌린다**: 내 셸의 cgroup(`/proc/self/cgroup`의 memory 줄) 아래에 하위 칸을 만들고 `memory.limit_in_bytes`·`memory.memsw.limit_in_bytes`를 12~13GB로 준 뒤, ComfyUI를 그 칸에 넣고(`echo $$ > …/cgroup.procs`) `oom_score_adj`를 1000으로 올려 켠다. 한도를 넘으면 ComfyUI만 꺼진다. 한도를 올릴 때는 memsw 먼저, 내릴 때는 limit 먼저.
-- Wan 2.2(18GB)는 `--fp8_e4m3fn-unet --cache-none`으로 켜야 CPU에서 읽힌다. 12/17에 448×256·25장·12번을 끝까지 돌렸다(27분, 메모리 8.6GB). 결과는 0.3초 뒤부터 그림이 뭉개졌다 — 더 큰 크기는 돌려 보지 못했다. 돌려 보지 않은 것을 됐다고 쓰지 않는다.
+- Wan 2.2(18GB)는 `--fp8_e4m3fn-unet --cache-none`으로 켜야 CPU에서 읽힌다. 12/17에 448×256·25장·12번을 끝까지 돌렸다(27분, 메모리 8.6GB). 결과는 0.3초 뒤부터 그림이 뭉개졌다. 같은 날 640×640·25장·20번은 1시간 28분(메모리 11.2GB, 한도 13GB)에 끝났고 1초 내내 캐릭터 생김새가 유지됐다. 크기와 횟수 중 무엇이 갈랐는지는 모른다. 1초보다 긴 길이·720p는 돌려 보지 못했다. 돌려 보지 않은 것을 됐다고 쓰지 않는다. 큰 모델이 도는 동안 자동 점검을 함께 돌리면 둘 다 느려지고, 타이밍에 기대는 점검이 드물게 흔들린다.
 - 실제 사이트 주소(https)에서 내 PC로 가는 요청은 Chrome의 "로컬 네트워크 연결" 허용에 걸린다. 흉내 내려면 `page.route('https://worksmoothie1004.github.io/**')`로 로컬 파일을 대신 내주고(`.mjs`·`.js`의 MIME 형식 포함) `context.grantPermissions(['local-network-access'])`를 준다. 헤드리스는 허용 창을 띄우지 못해 허용 없이는 그냥 막힌다.
 - **페이지를 열기만 해서는 내 PC로 요청을 보내지 않는다**(공개 주소에서 허용 창이 갑자기 뜬다). 사용자가 누른 뒤이거나 이미 허용된 경우에만 보낸다 — `localAccessState()`로 확인.
+- 윈도우 설치 도구 점검에는 `python3`이 필요하다. 개발 환경에는 윈도우도 PowerShell도 없다(PowerShell 배포 저장소는 네트워크가 막는다. 다른 길로 구하려 하지 않는다). 그래서 `install.ps1`·`.bat`은 **돌려 보지 못한 채로 남아 있다** — 고칠 때마다 README·ROADMAP의 "확인하지 못한 것"을 그대로 둔다. 대신 점검이 깨지기 쉬운 곳을 본다: `.bat`은 영문·CRLF, `.ps1`은 UTF-8 BOM·CRLF(편집기로 고친 뒤 BOM·CRLF가 빠졌는지 확인), PowerShell 5.1이 모르는 문법(`??` `?.` `&&` `||`) 없음, 괄호 짝, 그래픽 카드 이름 가리는 식. 문법은 `@vscode/tree-sitter-wasm`의 PowerShell 문법을 임시 폴더에 받아 볼 수 있다(숫자 뒤 `GB`, 혼자 있는 `-` 인자는 오류로 본다 → 피해서 쓴다).
+- `setup.py`·`serve.py`는 ComfyUI 묶음판의 파이썬으로 돈다. 그 파이썬은 스크립트 옆의 다른 파일을 불러오지 못하므로(`python313._pth`) 파일 하나에 기본 기능만으로 쓴다. 화면에 찍는 글자는 cp949에 있는 것만 쓴다(✔ 같은 기호는 쓰지 않는다).
 - CDN에서 받는 실행 엔진(ONNX Runtime, Transformers.js)이 필요한 기능은 오프라인 점검에서 "실패해도 앱이 멈추지 않는지"를 보고, 실제 동작은 `[온라인]` 단계로 본다.
 
 ## 구조
@@ -83,8 +85,11 @@ npm start            # http://127.0.0.1:8080
 | `src/video/renderer.js` | WebGL2 렌더러. `setSource`는 그림·영상 요소를 받고, 영상은 `updateSource`로 장면마다 다시 올린다 |
 | `src/video/timeline.js` | 샷 배치, 전환, 시간 → 프레임. 그림 샷(`newShot`)과 영상 클립 샷(`newClipShot`, `kind: 'clip'`, 앞 자르기 `clipStart`·길이 `duration`) |
 | `src/video/exporter.js` | WebCodecs로 프레임 단위 인코딩 (MP4/WebM), 안 되면 실시간 녹화 |
+| `src/lib/util.js`의 `frameShown(video, t)` | 영상이 그 시각의 장면을 실제로 올릴 때까지 기다린다. `seeked` 직후에 바로 그리면 바쁜 PC에서 옛 장면이 찍힌다. 찾아가기 **전에** 걸어 두고 `seeked` 뒤에 기다린다 |
 | `src/video/sources.js` | 이미지·깊이·영상 클립 불러오기와 캐시. 내보낼 때는 `seekVideos(frame)`로 정확한 시각을 찾아간 뒤 그리고, 미리보기는 `syncVideos(frame, playing)`로 맞춘다 |
 | `src/ui/` | 탭별 화면, 공용 미리보기(`stage.js`). `ai-tab.js`가 AI 영상(내 PC 연결) 탭, `character-tab.js`가 캐릭터 탭 |
+| `tools/windows/` | 윈도우 설치 도구. `install.bat`(두 번 누르는 파일) → `install.ps1`(그래픽 카드 확인, ComfyUI 공식 묶음판 받아 풀기) → `setup.py`(묶음판의 파이썬으로 실행: 모델 받기·해시 확인, 앱 복사, 켜는 파일 `Smoothie-Start.bat` 만들기) |
+| `tools/serve.py` | 파이썬 기본 기능만 쓰는 앱 서버(127.0.0.1:8790). 설치 도구가 앱 폴더에 함께 복사한다 |
 | `tests/mock-comfy.mjs`, `tests/fixtures/` | 점검용 모의 ComfyUI 서버와, 진짜 ComfyUI가 만든 3KB 영상(앞 절반 파랑·뒤 절반 주황) |
 
 ## 새 기능을 붙일 때
@@ -97,6 +102,7 @@ npm start            # http://127.0.0.1:8080
 - **씬빌더에 넣을 수 있는 것**: 갤러리의 영상은 `addClipToScene(asset, { clipStart })`(`src/ui/cards.js`)로 넣는다. 클립 샷은 깊이·카메라를 쓰지 않는다(평평한 깊이 `FLAT_DEPTH`).
 - **AI 영상의 크기·길이·초안·조각 수**: `comfy-workflows.js`의 `VIDEO_SIZES`·`VIDEO_LENGTHS`·`DRAFT_SIZES`·`VIDEO_PARTS`. Wan 2.2 5B는 가로·세로가 32의 배수여야 한다. 초안 크기는 480p급 아래로 내리지 않는다(448×256은 실제 모델에서 그림이 뭉개졌다).
 - **내 PC(ComfyUI) 작업 프리셋**: `comfy-workflows.js`에 API 형식 그래프를 돌려주는 함수를 더하고, 필요한 노드·모델 파일을 `connectComfy()`의 `object_info` 목록과 `findWanModels()` 같은 확인 함수로 먼저 검사한다. 노드 이름과 입력 이름은 짐작하지 말고 ComfyUI 소스나 `/object_info` 응답으로 확인한다(선택 목록은 `[[값…], {…}]`과 `["COMBO", {options}]` 두 모양이 있다). ComfyUI(GPL-3.0)의 코드는 이 저장소에 넣지 않는다.
+- **내 PC용 모델 파일을 바꾸거나 더하면** `tools/windows/setup.py`의 `MODELS`도 같이 고친다(파일 이름·폴더·주소·크기·SHA-256). 크기와 해시는 Hugging Face의 `/api/models/<저장소>/tree/main/<폴더>` 응답(`lfs.size`, `lfs.oid`)에서 읽는다. 점검이 앱의 목록과 맞춰 본다.
 - 무거운 모델은 워커에서 돌리고, 내려받은 파일은 Cache Storage에 넣어 다시 받지 않게 한다.
 - 모델이 몇 MB 수준으로 작고 라이선스가 허락하면 `vendor/models/`에 함께 싣는다(외부 저장소가 사라져도 동작). 출처·해시·변환 방법을 `tools/`에 남긴다. 내려받은 가중치(pickle)는 torch로 바로 열지 말고 제한된 unpickler로 읽는다.
 - GPU를 쓸 때는 `pickGpuAdapter()`로 고른다. `'gpu' in navigator`만 보면 소프트웨어 GPU를 진짜로 착각한다.

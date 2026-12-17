@@ -17,6 +17,7 @@ const TRANS_BY_ID = Object.fromEntries(TRANSITIONS.map((t) => [t.id, t]));
 export function newShot(partial = {}) {
   return {
     id: uid('shot'),
+    kind: 'image', // 'image'(그림에 카메라를 입힌 샷) | 'clip'(영상 클립을 그대로 트는 샷)
     mode: 'single', // 'single' | 'morph'(시작·끝 프레임)
     srcA: null,
     srcB: null,
@@ -35,6 +36,29 @@ export function newShot(partial = {}) {
 }
 
 export const cloneShot = (s) => ({ ...s, id: uid('shot'), cameras: [...s.cameras], fx: [...s.fx] });
+
+/** 영상 클립 샷에서 쓸 수 있는 가장 짧은 길이(초) */
+export const CLIP_MIN = 0.3;
+
+/**
+ * 영상 클립을 그대로 트는 샷. 카메라와 깊이는 쓰지 않는다(영상 자체가 움직이므로).
+ * @param {string} assetId 갤러리의 영상 id
+ * @param {number} clipLength 영상 전체 길이(초)
+ * @param {number} [clipStart] 앞에서 잘라 낼 길이(초)
+ */
+export function newClipShot(assetId, clipLength, clipStart = 0) {
+  const start = clamp(clipStart, 0, Math.max(0, clipLength - CLIP_MIN));
+  return newShot({ kind: 'clip', srcA: assetId, cameras: [], depthStrength: 0, clipLength, clipStart: start, duration: Math.max(CLIP_MIN, clipLength - start) });
+}
+
+/** 클립 샷의 길이·자르기 값을 영상 길이 안으로 맞춘다 (화면에서 값을 바꾼 뒤 부른다) */
+export function fitClip(shot) {
+  if (shot.kind !== 'clip') return shot;
+  const len = Math.max(CLIP_MIN, Number(shot.clipLength) || 0);
+  shot.clipStart = clamp(Number(shot.clipStart) || 0, 0, len - CLIP_MIN);
+  shot.duration = clamp(Number(shot.duration) || len, CLIP_MIN, len - shot.clipStart);
+  return shot;
+}
 
 function overlapOf(prev, shot) {
   if (!prev || shot.transition === 'cut') return 0;
@@ -74,9 +98,11 @@ export function evalShot(shot, localTime, getSource, outAspect) {
   const t = remapTime(raw, shot.timing, shot.loop);
   const cam = evalCamera(shot.cameras, t, shot.intensity, { time: localTime, dur: shot.duration });
   const a = getSource(shot.srcA);
-  const b = shot.mode === 'morph' ? getSource(shot.srcB) : null;
+  const isClip = shot.kind === 'clip';
+  const b = !isClip && shot.mode === 'morph' ? getSource(shot.srcB) : null;
   const layers = [];
-  if (a) layers.push({ src: shot.srcA, mix: 1 });
+  // 클립 샷은 이 순간에 영상의 몇 초 지점을 보여야 하는지(videoTime)를 함께 적는다. 스테이지가 그 장면을 텍스처로 올린다.
+  if (a) layers.push(isClip ? { src: shot.srcA, mix: 1, videoTime: (shot.clipStart || 0) + clamp(localTime, 0, shot.duration) } : { src: shot.srcA, mix: 1 });
   if (b) layers.push({ src: shot.srcB, mix: a ? Ease.io(raw) : 1 });
   const ref = a || b;
   const safeZoom = ref ? safeZoomFor(shot, ref.aspect, outAspect) : 1;
@@ -130,12 +156,18 @@ export function frameAt(shots, T, getSource, outAspect) {
   return { a: sa, b: sb, mix, trans: (TRANS_BY_ID[type] || TRANSITIONS[1]).code, fx, post, time, shotIndex: i };
 }
 
-/** 샷이 참조하는 모든 이미지 asset id */
+/** 샷이 참조하는 모든 asset id (그림과 영상 클립) */
 export function assetIdsOf(shots) {
   const ids = new Set();
   for (const s of shots) {
     if (s.srcA) ids.add(s.srcA);
-    if (s.mode === 'morph' && s.srcB) ids.add(s.srcB);
+    if (s.kind !== 'clip' && s.mode === 'morph' && s.srcB) ids.add(s.srcB);
   }
   return [...ids];
+}
+
+/** 프레임 설명 안에서 영상 클립을 쓰는 층만 모은다: [{src, videoTime}] */
+export function videoLayersOf(frame) {
+  if (!frame) return [];
+  return [frame.a, frame.b].flatMap((s) => (s ? s.layers : [])).filter((l) => l.videoTime != null);
 }

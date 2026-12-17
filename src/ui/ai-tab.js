@@ -5,11 +5,14 @@ import {
   DEFAULT_URL, normalizeUrl, launchCommand, loadComfySettings, saveComfySettings, addressKind,
   refreshComfy, ensureComfy, comfyInfo, runWorkflow, uploadImage, localAccessState,
 } from '../engines/comfy.js';
-import { WAN_FILES, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_FPS, findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow } from '../engines/comfy-workflows.js';
+import {
+  WAN_FILES, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
+  findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow,
+} from '../engines/comfy-workflows.js';
 import { findMentions, castPrompt } from '../lib/characters.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { state } from '../state.js';
-import { assetCard, pickImage } from './cards.js';
+import { assetCard, pickImage, addClipToScene } from './cards.js';
 import { translationNote, generateImage, castChips } from './image-tab.js';
 
 const COMFY_HOME = 'https://github.com/comfyanonymous/ComfyUI';
@@ -53,6 +56,8 @@ export function initAiTab(root) {
     mode: saved.mode === 'custom' ? 'custom' : 'wan',
     size: VIDEO_SIZES.some((s) => s.id === saved.size) ? saved.size : VIDEO_SIZES[0].id,
     length: VIDEO_LENGTHS.some((l) => l.id === saved.length) ? saved.length : VIDEO_LENGTHS[0].id,
+    parts: VIDEO_PARTS.some((p) => p.id === saved.parts) ? saved.parts : 1, // 길게 만들기: 이어 만들 조각 수
+    draft: !!saved.draft, // 초안으로 먼저 보기
     startId: null,
     busy: false,
     ctrl: null,
@@ -186,21 +191,43 @@ export function initAiTab(root) {
   const translated = el('p', { class: 'hint translated', id: 'ai-translated', hidden: true });
 
   // ── 크기·길이·고급
-  const chipRow = (id, items, get, set) =>
-    el('div', { class: 'chips', role: 'radiogroup', id }, items.map((it) =>
-      el('button', {
-        class: 'chip-btn' + (get() === it.id ? ' on' : ''), role: 'radio', 'aria-checked': get() === it.id, dataset: { id: it.id }, title: it.title || '',
-        onclick: (e) => {
-          set(it.id);
-          for (const b of e.currentTarget.parentNode.children) {
-            const on = b.dataset.id === String(it.id);
-            b.classList.toggle('on', on);
-            b.setAttribute('aria-checked', on);
-          }
-        },
-      }, it.name)));
-  const sizeRow = chipRow('ai-size', VIDEO_SIZES.map((s) => ({ ...s, title: `${s.width}×${s.height}` })), () => ui.size, (v) => { ui.size = v; saveComfySettings({ size: v }); });
-  const lengthRow = chipRow('ai-length', VIDEO_LENGTHS, () => ui.length, (v) => { ui.length = Number(v); saveComfySettings({ length: ui.length }); });
+  /** 눌린 단추 표시를 값에 맞춘다 (코드에서 값을 바꿨을 때도 쓴다) */
+  const markChips = (row, value) => {
+    for (const b of row.children) {
+      const on = b.dataset.id === String(value);
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on);
+    }
+  };
+  const chipRow = (id, items, get, set) => {
+    const row = el('div', { class: 'chips', role: 'radiogroup', id }, items.map((it) =>
+      el('button', { class: 'chip-btn', role: 'radio', dataset: { id: it.id }, title: it.title || '', onclick: () => { set(it.id); markChips(row, it.id); } }, it.name)));
+    markChips(row, get());
+    return row;
+  };
+  const sizeRow = chipRow('ai-size', VIDEO_SIZES.map((s) => ({ ...s, title: `${s.width}×${s.height}` })), () => ui.size, (v) => { ui.size = v; saveComfySettings({ size: v }); syncLong(); });
+  const lengthRow = chipRow('ai-length', VIDEO_LENGTHS, () => ui.length, (v) => { ui.length = Number(v); saveComfySettings({ length: ui.length }); syncLong(); });
+  // 길게 만들기: 끝 장면에서 이어 만들어 한 편으로 (Flow의 연장, Higgsfield의 Extend 에 해당)
+  const partsRow = chipRow('ai-parts', VIDEO_PARTS, () => ui.parts, (v) => { ui.parts = Number(v); saveComfySettings({ parts: ui.parts }); syncLong(); });
+  const partsHint = el('p', { class: 'hint', id: 'ai-parts-hint' });
+  // 초안으로 먼저 보기 (Flow의 360p 초안, Higgsfield의 Draft Mode 에 해당)
+  const draftToggle = el('input', { type: 'checkbox', id: 'ai-draft', checked: ui.draft, onchange: () => { ui.draft = draftToggle.checked; saveComfySettings({ draft: ui.draft }); syncLong(); } });
+  const draftHint = el('p', { class: 'hint', id: 'ai-draft-hint' });
+  function syncLong() {
+    const secs = Math.round((ui.length - 1) / VIDEO_FPS);
+    const full = VIDEO_SIZES.find((x) => x.id === ui.size) || VIDEO_SIZES[0];
+    const d = draftSizeOf(full);
+    const same = d.width === full.width && d.height === full.height;
+    draftHint.textContent = ui.draft
+      ? `${same ? `고른 크기(${d.width}×${d.height})가 이미 작아서 그리는 횟수만 줄여(${DRAFT_STEPS}번까지)` : `작게(${d.width}×${d.height})·적은 횟수(${DRAFT_STEPS}번까지)로`} 빨리 만들어 움직임부터 봅니다. 마음에 들면 결과의 「✨ 본편 만들기」로 고른 설정대로 다시 만듭니다. 같은 프롬프트·시드·시작 그림을 쓰지만 움직임이 초안과 똑같지는 않습니다.`
+      : '켜 두면 작고 빠른 초안부터 만듭니다. 프롬프트가 통하는지 먼저 보고 싶을 때 쓰세요.';
+    for (const b of partsRow.children) b.disabled = ui.draft;
+    partsHint.textContent = ui.draft
+      ? '초안은 한 조각만 만듭니다.'
+      : ui.parts > 1
+        ? `앞 조각의 끝 장면에서 이어 만들어 약 ${secs * ui.parts}초로 늘리고, 씬빌더에 차례로 넣습니다. 프롬프트를 여러 줄로 쓰면 한 줄이 한 조각의 움직임이 됩니다. 이어 갈수록 화질과 생김새가 조금씩 흐트러질 수 있습니다.`
+        : '더 긴 장면이 필요하면 조각 수를 늘리세요. 끝 장면에서 이어 만들어 씬빌더에 차례로 넣습니다.';
+  }
   const steps = el('input', { type: 'number', id: 'ai-steps', min: 4, max: 50, value: Number(saved.steps) || 20, 'aria-label': '그리는 횟수', onchange: () => saveComfySettings({ steps: Number(steps.value) || 20 }) });
   const seed = el('input', { type: 'number', id: 'ai-seed', min: 0, max: 2147483647, value: randomSeed(), 'aria-label': '시드' });
   const wanBox = el(
@@ -211,6 +238,11 @@ export function initAiTab(root) {
     el('div', { class: 'field-label' }, `길이 (1초에 ${VIDEO_FPS}장)`),
     lengthRow,
     el('p', { class: 'hint' }, '처음에는 「가볍게」와 2초로 해 보세요. 크기와 길이를 늘릴수록 그래픽 카드 메모리와 시간이 많이 듭니다.'),
+    el('label', { class: 'check check-tight' }, draftToggle, el('span', {}, '⚡ 초안으로 먼저 보기')),
+    draftHint,
+    el('div', { class: 'field-label' }, '길게 만들기'),
+    partsRow,
+    partsHint,
     el('details', { class: 'guide' }, el('summary', {}, '고급 설정'),
       el('div', { class: 'row' },
         el('label', { class: 'mini-field grow' }, el('span', {}, '그리는 횟수(steps) — 많을수록 또렷하고 느림'), steps)))
@@ -244,7 +276,7 @@ export function initAiTab(root) {
   );
 
   // ── 실행
-  const goBtn = el('button', { class: 'btn btn-primary btn-wide', id: 'ai-go', onclick: run }, '🎬 AI 영상 만들기');
+  const goBtn = el('button', { class: 'btn btn-primary btn-wide', id: 'ai-go', onclick: () => run() }, '🎬 AI 영상 만들기');
   const cancelBtn = el('button', { class: 'btn btn-wide', id: 'ai-cancel', hidden: true, onclick: () => ui.ctrl?.abort() }, '취소');
   const bar = el('progress', { class: 'ai-progress', id: 'ai-progress', max: 1, hidden: true });
   const status = el('p', { class: 'status-line', id: 'ai-status', 'aria-live': 'polite' });
@@ -296,86 +328,131 @@ export function initAiTab(root) {
     return uploadImage(info.url, blob, `smoothie-${asset.id}.${ext}`, { signal });
   }
 
-  async function run() {
+  /**
+   * @param {{final?:string, seed?:number}} [opts] final: 본편으로 다시 만드는 초안의 id (초안·길게 만들기 설정을 무시하고 한 조각만 만든다)
+   */
+  async function run(opts = {}) {
     if (ui.busy) return;
     const text = prompt.value.trim();
-    if (ui.mode === 'wan' && !text) { toast('어떻게 움직일지 프롬프트를 적어 주세요', 'warn'); prompt.focus(); return; }
+    const wan = ui.mode === 'wan';
+    if (wan && !text) { toast('어떻게 움직일지 프롬프트를 적어 주세요', 'warn'); prompt.focus(); return; }
     if (ui.mode === 'custom' && !ui.custom) { toast('먼저 워크플로 파일을 올려 주세요', 'warn'); return; }
     if (ui.mode === 'custom' && ui.custom.plan.tokens.includes('image') && !ui.startId) { toast('이 워크플로는 시작 이미지가 필요합니다({{image}} 자리). 시작 이미지를 골라 주세요', 'warn', 6000); return; }
+    const draft = wan && ui.draft && !opts.final;
+    const parts = wan && !draft && !opts.final ? ui.parts : 1;
     ui.ctrl = new AbortController();
     const { signal } = ui.ctrl;
     setBusy(true);
     translated.hidden = true;
     const report = progressReporter();
+    const made = []; // 이번에 만든 영상들 (길게 만들기에서 앞 조각의 끝 장면을 꺼내고, 끝나면 씬빌더에 넣는다)
+    let firstStart; // 첫 조각의 시작 이미지. 길게 만들기가 끝나면 시작 이미지 칸을 이것으로 되돌린다
     try {
       report('내 PC에 연결하는 중…', null);
       const info = await ensureComfy({ url: normalizeUrl(urlInput.value) || undefined, signal, onStatus: (s) => report(s, null) });
       let models = null;
-      if (ui.mode === 'wan') {
+      if (wan) {
         models = findWanModels(info);
         if (!models.ready) {
           guide.open = true;
           throw new Error(models.nodesMissing.length ? 'ComfyUI가 오래돼 영상 기능이 없습니다. ComfyUI를 최신으로 업데이트해 주세요.' : `영상 모델 파일이 없습니다: ${models.missing.map((f) => f.file).join(', ')}. 「처음이라면」 안내의 3번을 따라 넣은 뒤 「연결 확인」을 눌러 주세요.`);
         }
       }
-      const size = VIDEO_SIZES.find((s) => s.id === ui.size) || VIDEO_SIZES[0];
-      const seedValue = Number(seed.value) || randomSeed();
-      const mentioned = findMentions(text);
-      // 캐릭터가 나오는데 시작 이미지가 없으면, 기준 그림을 보고 첫 장면부터 그린다. 그래야 영상 속 생김새가 기준 그림과 같아진다.
-      if (ui.mode === 'wan' && mentioned.length && !ui.startId) {
-        if (findKleinModels(info).ready && mentioned.some((c) => c.refId)) {
-          report('캐릭터 기준 그림으로 첫 장면을 그리는 중…', null);
-          const frame = await generateImage({
-            prompt: text, styleId: 'none', engineId: 'comfy', width: size.width, height: size.height, seed: seedValue, signal,
-            onStatus: (s) => report(`첫 장면: ${s}`, null), meta: { note: 'AI 영상 첫 장면' },
-          });
-          await setStart(frame.id);
-        } else {
-          toast('캐릭터 기준 그림을 보고 그리는 모델(FLUX.2 klein)이나 기준 그림이 없어, 생김새 설명만으로 만듭니다. 기준 그림과 다르게 나올 수 있습니다.', 'warn', 7000);
-        }
-      }
-      let promptEn = text;
-      const showSent = (tr) => {
-        translated.textContent = translationNote(tr);
-        translated.classList.toggle('warn', tr.via === 'failed');
-        translated.hidden = false;
-      };
-      if (mentioned.length) {
-        // 영상 모델은 그림을 따로 받지 않으므로(시작 이미지 한 장뿐) 누가 누구인지 생김새 설명으로 알려 준다
-        const built = await castPrompt(text, { reference: false, translate: state.translate, signal, onStatus: (s) => report(s, null) });
-        promptEn = built.prompt;
-        showSent({ text: built.prompt, via: built.translation?.via === 'failed' ? 'failed' : 'cast' });
-      } else if (text && state.translate && hasKorean(text)) {
-        const tr = await translatePrompt(text, { signal, onStatus: (s) => report(s, null) });
-        promptEn = tr.text;
-        showSent(tr);
-      }
-      let workflow;
-      if (ui.mode === 'wan') {
-        report('시작 이미지를 내 PC로 보내는 중…', null);
-        const image = await startImageFile(info, size.width, size.height, signal);
-        workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: Math.min(50, Math.max(4, Number(steps.value) || 20)), seed: seedValue });
-      } else {
-        const image = ui.custom.slots.image ? await startImageFile(info, 0, 0, signal) : null;
-        workflow = fillWorkflow(ui.custom, { prompt: promptEn, image: image || '', seed: seedValue });
-      }
-      const results = await runWorkflow(info.url, workflow, { signal, onStatus: report });
-      const meta = { prompt: text || undefined, seed: seedValue, model: ui.mode === 'wan' ? 'wan2.2-5b' : `custom:${ui.customName}`, startFrom: ui.startId || undefined };
-      if (mentioned.length) meta.cast = mentioned.map((c) => c.name);
-      if (promptEn !== text) meta.promptEn = promptEn;
+      const full = VIDEO_SIZES.find((s) => s.id === ui.size) || VIDEO_SIZES[0];
+      const size = draft ? draftSizeOf(full) : full;
+      const fullSteps = Math.min(50, Math.max(4, Number(steps.value) || 20));
+      const useSteps = draft ? Math.min(fullSteps, DRAFT_STEPS) : fullSteps;
+      const seedValue = opts.seed ?? (Number(seed.value) || randomSeed());
+      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+      const chainId = parts > 1 ? `chain_${Date.now().toString(36)}` : null;
       let videos = 0;
       let images = 0;
-      for (const r of results) {
-        if (r.kind === 'video') { await saveVideoResult(r.blob, r.filename, meta); videos++; }
-        else { await addImageAsset(r.blob, { ...meta, engine: 'comfy', source: 'generated' }); images++; }
+      for (let part = 0; part < parts; part++) {
+        const say = parts > 1 ? (t, p) => report(`조각 ${part + 1}/${parts} · ${t}`, p) : report;
+        // 길게 만들기에서 프롬프트가 여러 줄이면 한 줄이 한 조각이다(줄이 모자라면 마지막 줄을 되풀이)
+        const partText = parts > 1 && lines.length > 1 ? lines[Math.min(part, lines.length - 1)] : text;
+        const partSeed = seedValue + part;
+        const mentioned = findMentions(partText);
+        if (part > 0) {
+          // 앞 조각의 마지막 장면에서 이어 간다
+          say('앞 조각의 마지막 장면을 꺼내는 중…', null);
+          const prev = made.at(-1);
+          const f = await videoFrame(prev.blob, 'last');
+          const joint = await addImageAsset(await canvasToBlob(f.canvas, 'image/png'), { source: 'snapshot', from: prev.id, note: '길게 만들기 이음 장면' });
+          await setStart(joint.id);
+        } else if (wan && mentioned.length && !ui.startId) {
+          // 캐릭터가 나오는데 시작 이미지가 없으면, 기준 그림을 보고 첫 장면부터 그린다. 그래야 영상 속 생김새가 기준 그림과 같아진다.
+          // 초안이어도 본편 크기로 그려 둔다(본편을 만들 때 그대로 다시 쓴다).
+          if (findKleinModels(info).ready && mentioned.some((c) => c.refId)) {
+            say('캐릭터 기준 그림으로 첫 장면을 그리는 중…', null);
+            const frame = await generateImage({
+              prompt: partText, styleId: 'none', engineId: 'comfy', width: full.width, height: full.height, seed: partSeed, signal,
+              onStatus: (s) => say(`첫 장면: ${s}`, null), meta: { note: 'AI 영상 첫 장면' },
+            });
+            await setStart(frame.id);
+          } else {
+            toast('캐릭터 기준 그림을 보고 그리는 모델(FLUX.2 klein)이나 기준 그림이 없어, 생김새 설명만으로 만듭니다. 기준 그림과 다르게 나올 수 있습니다.', 'warn', 7000);
+          }
+        }
+        if (part === 0) firstStart = ui.startId;
+        let promptEn = partText;
+        const showSent = (tr) => {
+          translated.textContent = translationNote(tr);
+          translated.classList.toggle('warn', tr.via === 'failed');
+          translated.hidden = false;
+        };
+        if (mentioned.length) {
+          // 영상 모델은 그림을 따로 받지 않으므로(시작 이미지 한 장뿐) 누가 누구인지 생김새 설명으로 알려 준다
+          const built = await castPrompt(partText, { reference: false, translate: state.translate, signal, onStatus: (s) => say(s, null) });
+          promptEn = built.prompt;
+          showSent({ text: built.prompt, via: built.translation?.via === 'failed' ? 'failed' : 'cast' });
+        } else if (partText && state.translate && hasKorean(partText)) {
+          const tr = await translatePrompt(partText, { signal, onStatus: (s) => say(s, null) });
+          promptEn = tr.text;
+          showSent(tr);
+        }
+        let workflow;
+        if (wan) {
+          say('시작 이미지를 내 PC로 보내는 중…', null);
+          const image = await startImageFile(info, size.width, size.height, signal);
+          workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: useSteps, seed: partSeed });
+        } else {
+          const image = ui.custom.slots.image ? await startImageFile(info, 0, 0, signal) : null;
+          workflow = fillWorkflow(ui.custom, { prompt: promptEn, image: image || '', seed: partSeed });
+        }
+        const results = await runWorkflow(info.url, workflow, { signal, onStatus: say });
+        const meta = { prompt: partText || undefined, seed: partSeed, model: wan ? 'wan2.2-5b' : `custom:${ui.customName}`, startFrom: ui.startId || undefined };
+        if (wan) Object.assign(meta, { frames: ui.length, steps: useSteps });
+        if (draft) meta.draft = { size: full.id, steps: fullSteps }; // 본편으로 다시 만들 때 쓸 값
+        if (opts.final) meta.finalOf = opts.final;
+        if (chainId) meta.chain = { id: chainId, index: part, total: parts };
+        if (mentioned.length) meta.cast = mentioned.map((c) => c.name);
+        if (promptEn !== partText) meta.promptEn = promptEn;
+        for (const r of results) {
+          if (r.kind === 'video') { made.push(await saveVideoResult(r.blob, r.filename, meta)); videos++; }
+          else { await addImageAsset(r.blob, { ...meta, engine: 'comfy', source: 'generated' }); images++; }
+        }
+        if (parts > 1 && made.length !== part + 1) throw new Error('영상이 돌아오지 않아 이어 만들 수 없습니다.');
       }
-      const made = [videos && `영상 ${videos}개`, images && `그림 ${images}장`].filter(Boolean).join(', ');
-      status.textContent = `완료! 갤러리에 저장했습니다 (${made}).`;
-      toast(videos ? 'AI 영상을 만들었습니다' : '내 PC에서 그림을 만들었습니다', 'ok');
+      const count = [videos && `영상 ${videos}개`, images && `그림 ${images}장`].filter(Boolean).join(', ');
+      if (parts > 1) {
+        // 이음 장면이 두 번 나오지 않게, 둘째 조각부터는 첫 장면(앞 조각의 끝 장면과 같은 그림)을 잘라 내고 넣는다
+        for (const [i, v] of made.entries()) await addClipToScene(v, { clipStart: i ? 1 / VIDEO_FPS : 0, quiet: true });
+        const secs = made.reduce((sum, v) => sum + (v.meta.duration || 0), 0);
+        status.textContent = `완료! ${made.length}조각(약 ${Math.round(secs)}초)을 갤러리에 저장하고 씬빌더에 차례로 넣었습니다. 씬빌더에서 한 편으로 내보내세요.`;
+      } else {
+        status.textContent = draft
+          ? `초안 완료! 갤러리에 저장했습니다 (${count}). 마음에 들면 결과의 「✨ 본편 만들기」를 누르세요.`
+          : `완료! 갤러리에 저장했습니다 (${count}).`;
+      }
+      toast(videos ? (draft ? 'AI 영상 초안을 만들었습니다' : 'AI 영상을 만들었습니다') : '내 PC에서 그림을 만들었습니다', 'ok');
       seed.value = randomSeed();
     } catch (e) {
       fail(e, '영상 생성 실패');
+      if (parts > 1 && made.length) status.textContent = `${status.textContent} 끝난 조각 ${made.length}개는 갤러리에 있습니다.`.trim();
     } finally {
+      // 길게 만들기는 시작 이미지 칸을 이음 장면으로 바꿔 가며 돈다. 끝나면 처음 것으로 되돌린다.
+      if (parts > 1 && firstStart !== undefined && ui.startId !== firstStart) await setStart(firstStart);
       setBusy(false);
       ui.ctrl = null;
     }
@@ -426,6 +503,24 @@ export function initAiTab(root) {
     } catch (e) {
       toast(e.message, 'error', 7000);
     }
+  });
+
+  // 초안 카드의 「본편 만들기」: 초안과 같은 프롬프트·시드·시작 그림으로, 처음 골랐던 크기로 다시 만든다
+  bus.on('ai:final', async (assetId) => {
+    const asset = await getAsset(assetId);
+    const m = asset?.meta;
+    if (!m?.draft) return;
+    if (ui.busy) return toast('지금 만드는 것이 끝난 뒤에 눌러 주세요', 'warn');
+    bus.emit('tab:show', 'ai');
+    ui.mode = 'wan';
+    prompt.value = m.prompt || '';
+    if (VIDEO_SIZES.some((x) => x.id === m.draft.size)) { ui.size = m.draft.size; markChips(sizeRow, ui.size); }
+    if (VIDEO_LENGTHS.some((x) => x.id === m.frames)) { ui.length = m.frames; markChips(lengthRow, ui.length); }
+    steps.value = m.draft.steps;
+    seed.value = m.seed;
+    await setStart(m.startFrom && (await getAsset(m.startFrom)) ? m.startFrom : null);
+    sync();
+    run({ final: asset.id, seed: m.seed });
   });
 
   root.append(
@@ -492,6 +587,7 @@ export function initAiTab(root) {
     wanBox.hidden = ui.mode !== 'wan';
     customBox.hidden = ui.mode !== 'custom';
     goBtn.textContent = ui.mode === 'wan' ? '🎬 AI 영상 만들기' : '▶ 내 워크플로 실행';
+    syncLong();
     slotNote.textContent = ui.mode === 'wan'
       ? '비워 두면 글만으로 만듭니다. 프롬프트에 @캐릭터를 쓰면 기준 그림을 보고 첫 장면부터 그려서 시작합니다(FLUX.2 klein 필요).'
       : '워크플로에 이미지 불러오기(Load Image)가 있을 때만 쓰입니다.';

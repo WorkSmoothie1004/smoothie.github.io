@@ -199,6 +199,7 @@ input[type="range"] { accent-color: var(--berry); width: 100%; }
 .shot-strip .empty { flex: 1; }
 .shot-card { flex: none; width: 190px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
 .shot-card.current { border-color: var(--berry); box-shadow: 0 0 0 1px var(--berry); }
+.shot-card.shot-clip .shot-tag { background: var(--mint); }
 .shot-trans { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); min-height: 30px; }
 .shot-trans select { padding: 4px 6px; font-size: 12px; color: var(--text); }
 .shot-trans-first { color: var(--mint); font-weight: 700; }
@@ -228,6 +229,8 @@ input[type="range"] { accent-color: var(--berry); width: 100%; }
 .picker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; padding: 16px; overflow-y: auto; }
 .picker-tile { aspect-ratio: 1; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; padding: 0; background: #000; }
 .picker-tile:hover { border-color: var(--berry); }
+.picker-tile { position: relative; }
+.picker-tile .play-badge { left: 50%; top: 50%; transform: translate(-50%, -50%); color: #fff; }
 .picker-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .picker-upload { background: var(--bg); border-style: dashed; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; font-size: 12.5px; }
 .picker-upload span { font-size: 26px; }

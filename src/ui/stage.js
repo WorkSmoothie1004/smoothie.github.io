@@ -102,6 +102,7 @@ class Stage {
     if (!this.renderer || this.exporting) return;
     const shots = this.shots();
     const frame = frameAt(shots, this.time, this.sources.get, this.renderer.aspect);
+    this.sources.syncVideos(frame, this.playing); // 영상 클립을 지금 시각에 맞춘다(장면이 늦게 준비되면 다시 그려진다)
     this.renderer.render(frame);
     const total = this.total();
     this.scrub.value = total > 0 ? Math.round((this.time / total) * 1000) : 0;
@@ -111,8 +112,10 @@ class Stage {
 
   _updateDepthChip() {
     if (!this.sources) return;
-    const ids = assetIdsOf(this.shots());
-    if (!ids.length) { this.depthChip.textContent = ''; return; }
+    // 영상 클립은 깊이를 쓰지 않으므로 그림 샷만 센다
+    const ids = assetIdsOf(this.shots()).filter((id) => !this.sources.isClip(id));
+    this.depthBtn.hidden = !ids.length && assetIdsOf(this.shots()).length > 0;
+    if (!ids.length) { this.depthChip.className = 'chip chip-muted'; this.depthChip.textContent = ''; return; }
     const pending = this.sources.hasPendingDepth(ids);
     const allAI = ids.every((id) => this.sources.depthKind(id) === 'ai');
     this.depthChip.className = 'chip ' + (allAI ? 'chip-ok' : pending ? 'chip-busy' : 'chip-muted');
@@ -140,6 +143,7 @@ class Stage {
   pause() {
     this.playing = false;
     this.playBtn.textContent = '▶';
+    this.sources?.pauseVideos();
   }
   toggle() {
     this.playing ? this.pause() : this.play();
@@ -156,6 +160,7 @@ class Stage {
     const frame = frameAt(this.shots(), time, this.sources.get, this.renderer.aspect);
     if (!frame) return null;
     if (!withFx) frame.fx = FX_DEFAULTS;
+    await this.sources.seekVideos(frame);
     this.renderer.render(frame);
     const blob = await this.renderer.snapshot('image/png');
     this.refresh();
@@ -188,7 +193,12 @@ class Stage {
       const duration = layout(shots).total;
       const result = await exportVideo({
         canvas: this.canvas,
-        drawFrame: (t) => this.renderer.render(frameAt(shots, t, this.sources.get, aspect)),
+        // 영상 클립이 있으면 그 시각의 장면을 정확히 찾아 올린 다음에 그린다
+        drawFrame: async (t) => {
+          const frame = frameAt(shots, t, this.sources.get, aspect);
+          await this.sources.seekVideos(frame);
+          this.renderer.render(frame);
+        },
         duration,
         fps: state.output.fps,
         signal: ctrl.signal,
@@ -197,11 +207,13 @@ class Stage {
           bar.firstChild.style.width = `${r * 100}%`;
         },
       });
-      this.renderer.render(frameAt(shots, Math.min(duration * 0.5, 1), this.sources.get, aspect));
+      const cover = frameAt(shots, Math.min(duration * 0.5, 1), this.sources.get, aspect);
+      await this.sources.seekVideos(cover);
+      this.renderer.render(cover);
       const thumb = await makeThumb(await this.renderer.snapshot('image/jpeg'));
       await addVideoAsset(result.blob, thumb, {
         width: full.width, height: full.height, fps: state.output.fps, duration, ext: result.ext, codec: result.codec,
-        shots: shots.length,
+        shots: shots.length, clips: shots.filter((x) => x.kind === 'clip').length || undefined,
       });
       downloadBlob(result.blob, `smoothie-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${result.ext}`);
       toast(`영상 완성! ${result.ext.toUpperCase()} · ${full.width}×${full.height} · ${fmtBytes(result.blob.size)} — 갤러리에도 저장했어요`, 'ok', 6000);

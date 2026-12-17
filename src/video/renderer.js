@@ -145,25 +145,39 @@ export class Renderer {
   /**
    * 소스(이미지 + 깊이) 텍스처를 올린다.
    * @param {string} key
-   * @param {ImageBitmap|HTMLCanvasElement} image
+   * @param {ImageBitmap|HTMLCanvasElement|HTMLVideoElement} image 영상이면 지금 보이는 장면이 올라간다
    * @param {{width:number,height:number,data:Uint8Array,focus?:number}} depth
    */
   setSource(key, image, depth) {
     const gl = this.gl;
     this.dropSource(key);
+    const live = !!image.videoWidth; // 영상은 장면마다 다시 올리므로 밉맵을 만들지 않는다
+    const width = image.videoWidth || image.width;
+    const height = image.videoHeight || image.height;
     const color = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, color);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    if (!live) gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, live ? gl.LINEAR : gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
     if (this.aniso) gl.texParameterf(gl.TEXTURE_2D, this.aniso.ext.TEXTURE_MAX_ANISOTROPY_EXT, this.aniso.max);
-    const src = { color, depth: null, aspect: image.width / image.height, width: image.width, height: image.height, focus: 0.5 };
+    const src = { color, depth: null, aspect: width / height, width, height, focus: 0.5, live };
     this.sources.set(key, src);
     this.setDepth(key, depth);
+  }
+
+  /** 영상 클립의 지금 장면을 이미 만든 텍스처에 다시 올린다 */
+  updateSource(key, video) {
+    const gl = this.gl;
+    const src = this.sources.get(key);
+    if (!src || !video.videoWidth) return false;
+    gl.bindTexture(gl.TEXTURE_2D, src.color);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
+    return true;
   }
 
   /** 깊이 맵만 교체 (AI 깊이가 나중에 도착했을 때) */

@@ -27,11 +27,26 @@ const WAN_GGUF = /wan2[._]2.*ti2v.*5b.*\.gguf$/i;
 
 // 가로·세로는 32의 배수, 길이(장수)는 4의 배수 + 1 이어야 한다 (Wan22ImageToVideoLatent 의 규칙)
 export const VIDEO_SIZES = [
-  { id: 'land-s', name: '가로 · 가볍게', width: 832, height: 480 },
-  { id: 'port-s', name: '세로 · 가볍게', width: 480, height: 832 },
-  { id: 'land', name: '가로 · 720p', width: 1280, height: 704 },
-  { id: 'port', name: '세로 · 720p', width: 704, height: 1280 },
-  { id: 'square', name: '정사각', width: 704, height: 704 },
+  { id: 'land-s', name: '가로 · 가볍게', width: 832, height: 480, shape: 'land' },
+  { id: 'port-s', name: '세로 · 가볍게', width: 480, height: 832, shape: 'port' },
+  { id: 'land', name: '가로 · 720p', width: 1280, height: 704, shape: 'land' },
+  { id: 'port', name: '세로 · 720p', width: 704, height: 1280, shape: 'port' },
+  { id: 'square', name: '정사각', width: 704, height: 704, shape: 'square' },
+];
+// 초안(먼저 작게 만들어 움직임만 보는 것)에 쓰는 크기와 그리는 횟수. 가로·세로 모두 32의 배수여야 한다.
+// 480p급보다 더 줄이지 않는다: 실제 모델로 448×256을 돌려 보니 첫 장면 뒤 0.3초쯤부터 얼굴과 배경이 뭉개졌다(ROADMAP 12/17 기록).
+export const DRAFT_SIZES = { land: { width: 832, height: 480 }, port: { width: 480, height: 832 }, square: { width: 480, height: 480 } };
+export const DRAFT_STEPS = 12;
+/** 고른 크기에 맞는 초안 크기. 고른 크기가 이미 그만큼 작으면 그대로 쓴다(그리는 횟수만 줄어든다). */
+export const draftSizeOf = (size) => {
+  const d = DRAFT_SIZES[size?.shape] || DRAFT_SIZES.land;
+  return size && size.width * size.height <= d.width * d.height ? { width: size.width, height: size.height } : d;
+};
+/** 길게 만들기: 끝 장면에서 이어 만드는 조각 수 */
+export const VIDEO_PARTS = [
+  { id: 1, name: '한 조각' },
+  { id: 2, name: '2조각 이어서' },
+  { id: 3, name: '3조각 이어서' },
 ];
 export const VIDEO_FPS = 24;
 export const VIDEO_LENGTHS = [

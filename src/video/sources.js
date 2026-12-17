@@ -1,11 +1,28 @@
 // 소스 관리자: 갤러리의 이미지를 렌더러 텍스처로 올리고, 깊이 맵을 준비한다.
 // 깊이는 먼저 간이 깊이로 바로 보여 주고, AI 깊이가 계산되면 교체한다.
+// 영상 클립은 <video> 를 하나씩 들고 있다가, 필요한 시각의 장면을 텍스처로 다시 올린다(깊이는 평평하게).
 import { getAsset, getDepth, putDepth } from '../lib/db.js';
 import { blobToBitmap, bus } from '../lib/util.js';
 import { estimateDepthAI, heuristicDepth } from '../engines/depth.js';
+import { videoLayersOf } from './timeline.js';
 
 const MAX_TEXTURE_SIDE = 1920;
 const DEPTH_INPUT_SIDE = 770;
+// 영상 클립용 평평한 깊이 (입체 효과 없음)
+const FLAT_DEPTH = { width: 2, height: 2, data: new Uint8Array(4).fill(128), focus: 0.5, source: 'clip' };
+// 미리보기에서 영상이 타임라인과 이만큼(초) 넘게 어긋나면 다시 맞춘다
+const PREVIEW_DRIFT = 0.25;
+const SEEK_TIMEOUT = 8000;
+
+const waitEvent = (target, ev, timeoutMs) =>
+  new Promise((resolve, reject) => {
+    const done = (fn, v) => { clearTimeout(timer); target.removeEventListener(ev, onOk); target.removeEventListener('error', onErr); fn(v); };
+    const onOk = () => done(resolve);
+    const onErr = () => done(reject, new Error('이 브라우저가 영상을 읽지 못했습니다'));
+    const timer = setTimeout(() => done(reject, new Error('영상 장면을 불러오는 데 너무 오래 걸립니다')), timeoutMs);
+    target.addEventListener(ev, onOk);
+    target.addEventListener('error', onErr);
+  });
 
 export class SourceManager {
   constructor(renderer) {
@@ -13,7 +30,12 @@ export class SourceManager {
     this.loading = new Map();
     this.depthSource = new Map(); // id → 'ai' | 'heuristic'
     this.upgrades = new Map(); // id → 진행 중인 AI 깊이 계산
+    this.videos = new Map(); // id → { el, url, duration, shown(텍스처에 올라가 있는 시각), want(찾아가는 중인 시각) }
     this.useAI = true;
+  }
+
+  isClip(id) {
+    return this.videos.has(id);
   }
 
   /** timeline 이 쓰는 조회 함수 */
@@ -39,6 +61,7 @@ export class SourceManager {
   async _load(id) {
     const asset = await getAsset(id);
     if (!asset) throw new Error('이미지를 찾을 수 없습니다 (갤러리에서 삭제되었을 수 있어요)');
+    if (asset.kind === 'video') return this._loadVideo(id, asset);
     const bmp = await blobToBitmap(asset.blob, MAX_TEXTURE_SIDE);
     let depth = await getDepth(id).catch(() => null);
     const hadSaved = !!depth;
@@ -54,6 +77,101 @@ export class SourceManager {
       this.upgrades.set(id, up);
     }
     bmp.close();
+  }
+
+  async _loadVideo(id, asset) {
+    const url = URL.createObjectURL(asset.blob);
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    try {
+      const loaded = waitEvent(v, 'loadeddata', 20000);
+      v.src = url;
+      await loaded;
+      if (!Number.isFinite(v.duration)) {
+        // 실시간 녹화(WebM)는 길이가 안 적혀 있다. 맨 끝으로 가 보면 길이가 잡힌다.
+        const s = waitEvent(v, 'seeked', SEEK_TIMEOUT);
+        v.currentTime = 1e7;
+        await s;
+        const back = waitEvent(v, 'seeked', SEEK_TIMEOUT);
+        v.currentTime = 0;
+        await back;
+      }
+    } catch (e) {
+      URL.revokeObjectURL(url);
+      throw e;
+    }
+    this.renderer.setSource(id, v, FLAT_DEPTH);
+    this.videos.set(id, { el: v, url, duration: Number.isFinite(v.duration) ? v.duration : 0, shown: v.currentTime, want: null });
+    this.depthSource.set(id, 'clip');
+    bus.emit('source:ready', id);
+  }
+
+  /**
+   * 내보내기용: 프레임에 나오는 모든 영상 클립을 정확한 시각으로 옮긴 뒤 텍스처에 올린다.
+   * 다 끝난 뒤에 render() 를 부르면 그 장면이 그려진다.
+   */
+  async seekVideos(frame) {
+    for (const { src, videoTime } of videoLayersOf(frame)) {
+      const rec = this.videos.get(src);
+      if (!rec) continue;
+      const v = rec.el;
+      if (!v.paused) v.pause();
+      // 맨 끝 시각은 브라우저에 따라 빈 장면이 나오므로 조금 앞에서 멈춘다. 장면 경계에 딱 걸치지 않게 살짝 뒤로 민다.
+      const t = Math.min(Math.max(0, videoTime + 0.001), Math.max(0, rec.duration - 0.02));
+      if (Math.abs(v.currentTime - t) > 0.0005 || v.seeking) {
+        const s = waitEvent(v, 'seeked', SEEK_TIMEOUT);
+        v.currentTime = t;
+        await s;
+        // 미리보기가 걸어 둔 찾아가기가 먼저 끝났다고 알려 온 경우를 대비해, 정말 도착했는지 한 번 더 본다
+        if (v.seeking) await waitEvent(v, 'seeked', SEEK_TIMEOUT);
+      }
+      rec.want = null;
+      if (this.renderer.updateSource(src, v)) rec.shown = t;
+    }
+  }
+
+  /**
+   * 미리보기용: 기다리지 않고 영상을 타임라인에 맞춘다. 재생 중이면 영상도 같이 틀고, 멈춰 있으면 그 시각의 장면을 찾아 둔다.
+   * 장면이 나중에 준비되면 'source:ready' 를 알려 다시 그리게 한다.
+   */
+  syncVideos(frame, playing) {
+    const active = new Set();
+    for (const { src, videoTime } of videoLayersOf(frame)) {
+      const rec = this.videos.get(src);
+      if (!rec) continue;
+      active.add(src);
+      const v = rec.el;
+      const t = Math.min(Math.max(0, videoTime), Math.max(0, rec.duration - 0.02));
+      if (playing) {
+        if (v.paused || Math.abs(v.currentTime - t) > PREVIEW_DRIFT) {
+          v.currentTime = t;
+          v.play().catch(() => {});
+        }
+        if (v.readyState >= 2 && this.renderer.updateSource(src, v)) rec.shown = v.currentTime;
+      } else {
+        if (!v.paused) v.pause();
+        if (rec.want !== t && Math.abs(rec.shown - t) > 0.004) {
+          rec.want = t;
+          const onSeeked = () => {
+            if (rec.want !== t) return; // 그 사이 다른 시각을 찾기 시작했다
+            if (v.seeking) return void v.addEventListener('seeked', onSeeked, { once: true }); // 앞선 찾아가기가 끝난 신호였다. 이번 것을 더 기다린다
+            rec.want = null;
+            if (this.renderer.updateSource(src, v)) rec.shown = t;
+            bus.emit('source:ready', src);
+          };
+          v.addEventListener('seeked', onSeeked, { once: true });
+          v.currentTime = t;
+        }
+      }
+    }
+    // 지금 화면에 없는 클립은 멈춰 둔다
+    for (const [id, rec] of this.videos) if (!active.has(id) && !rec.el.paused) rec.el.pause();
+  }
+
+  pauseVideos() {
+    for (const rec of this.videos.values()) if (!rec.el.paused) rec.el.pause();
   }
 
   /** 진행 중인 AI 깊이 계산이 끝날 때까지(최대 timeoutMs) 기다린다 */

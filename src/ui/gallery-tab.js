@@ -7,10 +7,10 @@ export function initGalleryTab(root) {
   const grid = el('div', { class: 'grid', id: 'gallery-grid' });
   const count = el('span', { class: 'hint' });
   const file = el('input', {
-    type: 'file', accept: 'image/*', multiple: true, hidden: true,
+    type: 'file', id: 'gallery-file', accept: 'image/*,video/*', multiple: true, hidden: true,
     onchange: async () => {
       const added = await importFiles(file.files);
-      if (added.length) toast(`${added.length}장을 갤러리에 추가했습니다`, 'ok');
+      if (added.length) toast(`${added.length}개를 갤러리에 추가했습니다`, 'ok');
       file.value = '';
     },
   });
@@ -18,7 +18,7 @@ export function initGalleryTab(root) {
     el(
       'section',
       { class: 'content content-full' },
-      el('div', { class: 'content-head' }, el('h2', {}, '갤러리'), count, el('span', { class: 'spacer' }), el('button', { class: 'btn btn-accent', onclick: () => file.click() }, '＋ 내 이미지 올리기'), file),
+      el('div', { class: 'content-head' }, el('h2', {}, '갤러리'), count, el('span', { class: 'spacer' }), el('button', { class: 'btn btn-accent', onclick: () => file.click() }, '＋ 내 이미지·영상 올리기'), file),
       grid
     )
   );

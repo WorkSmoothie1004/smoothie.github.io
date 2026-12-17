@@ -46,10 +46,13 @@ npm start            # http://127.0.0.1:8080
 - 내 PC 연결(ComfyUI)은 모의 서버 `tests/mock-comfy.mjs`로 점검한다. `state.cors`(null이면 진짜 기본값처럼 403), `state.models`, `state.failWith`, `state.pollsBeforeDone`으로 상황을 바꾸고, 단계가 끝나면 원래 값으로 돌려놓는다(다음 단계가 물려받는다).
 - 모의 ComfyUI의 `state.klein`(FLUX.2 klein 파일 유무), `state.oldComfy`(FLUX.2 노드가 없는 옛 ComfyUI)로 캐릭터 기능의 상황을 바꾼다. 모의 서버도 진짜처럼 올리지 않은 그림을 `LoadImage`로 부르면 400을 준다(`example.png`만 처음부터 있다).
 - 모의 번역기는 `mockTranslator()`로 넣고, 답은 `setTranslations({원문: 영어})`로 정한다. 캐릭터 프롬프트는 번역하는 동안 `@이름`이 `X`·`Y`로 바뀌어 나가므로 원문도 그 모양으로 적는다. 페이지를 새로 고치면 모의 번역기가 사라지니 다시 넣는다.
+- 영상 클립 점검은 `tests/fixtures/`의 1초짜리 영상을 갤러리에 올려서 한다(`#gallery-file`에 `setInputFiles`). 앞 절반은 파랑, 뒤 절반은 주황이라 `clipFrame(t)`로 미리보기 색을 읽어 자르기·순서가 맞는지 본다. 내보낸 파일의 색도 같은 식으로 확인한다.
+- AI 영상 탭의 그리는 횟수(`#ai-steps`)는 접힌 「고급 설정」 안에 있어 `page.fill`이 기다리다 멈춘다. `setSteps(n)`으로 넣는다.
 - 무료 이미지 서버 모의 응답(`cloudRoute`)은 필요한 단계에서만 `page.route(CLOUD_URL, cloudRoute)`로 켜고 끝나면 끈다.
 - 점검이 멈추면 그때 화면에 떠 있던 안내와 실패한 요청이 함께 찍힌다.
 - 진짜 ComfyUI로 볼 때는 `python main.py --cpu --enable-cors-header http://127.0.0.1:8080`으로 켜고 `npm run test:comfy`. 모델 없이도 "연결 시험" 워크플로(LoadImage → RepeatImageBatch → CreateVideo → SaveVideo)는 돈다. FLUX.2 klein 파일이 있으면 캐릭터 실물 점검 단계가 하나 더 돈다(CPU로 3분쯤).
-- 개발 환경은 그래픽 카드가 없고 메모리 15GB를 모든 작업이 함께 쓴다. FLUX.2 klein(약 12GB)은 CPU로 돈다(512px 2분 30초). 도는 동안 자동 점검이나 다른 무거운 작업을 함께 돌리면 메모리가 모자라 서버가 죽는다. Wan 2.2(18GB)는 `--fp8_e4m3fn-unet --cache-none`으로 켜야 읽히고, 그래도 그리는 도중 메모리가 다 차서 개발 환경이 통째로 다시 켜졌다 — 완성된 영상은 본 적이 없다. 돌려 보지 않은 것을 됐다고 쓰지 않는다.
+- 개발 환경은 그래픽 카드가 없고 메모리 15GB를 모든 작업이 함께 쓴다. FLUX.2 klein(약 12GB)은 CPU로 돈다(512px 2분 30초). 큰 모델을 한도 없이 돌리다 메모리가 다 차면 개발 환경이 통째로 다시 켜진다. **큰 모델은 메모리 한도를 건 칸(cgroup) 안에서 돌린다**: 내 셸의 cgroup(`/proc/self/cgroup`의 memory 줄) 아래에 하위 칸을 만들고 `memory.limit_in_bytes`·`memory.memsw.limit_in_bytes`를 12~13GB로 준 뒤, ComfyUI를 그 칸에 넣고(`echo $$ > …/cgroup.procs`) `oom_score_adj`를 1000으로 올려 켠다. 한도를 넘으면 ComfyUI만 꺼진다. 한도를 올릴 때는 memsw 먼저, 내릴 때는 limit 먼저.
+- Wan 2.2(18GB)는 `--fp8_e4m3fn-unet --cache-none`으로 켜야 CPU에서 읽힌다. 12/17에 448×256·25장·12번을 끝까지 돌렸다(27분, 메모리 8.6GB). 결과는 0.3초 뒤부터 그림이 뭉개졌다 — 더 큰 크기는 돌려 보지 못했다. 돌려 보지 않은 것을 됐다고 쓰지 않는다.
 - 실제 사이트 주소(https)에서 내 PC로 가는 요청은 Chrome의 "로컬 네트워크 연결" 허용에 걸린다. 흉내 내려면 `page.route('https://worksmoothie1004.github.io/**')`로 로컬 파일을 대신 내주고(`.mjs`·`.js`의 MIME 형식 포함) `context.grantPermissions(['local-network-access'])`를 준다. 헤드리스는 허용 창을 띄우지 못해 허용 없이는 그냥 막힌다.
 - **페이지를 열기만 해서는 내 PC로 요청을 보내지 않는다**(공개 주소에서 허용 창이 갑자기 뜬다). 사용자가 누른 뒤이거나 이미 허용된 경우에만 보낸다 — `localAccessState()`로 확인.
 - CDN에서 받는 실행 엔진(ONNX Runtime, Transformers.js)이 필요한 기능은 오프라인 점검에서 "실패해도 앱이 멈추지 않는지"를 보고, 실제 동작은 `[온라인]` 단계로 본다.
@@ -76,10 +79,10 @@ npm start            # http://127.0.0.1:8080
 | `src/video/camera.js` | 카메라 프리셋, 겹치기, 속도 연출, 안전 줌 계산 |
 | `src/video/fx.js` | 시각 효과 프리셋 |
 | `src/video/glsl.js` | 셰이더 (깊이 변위 장면 + 후처리) |
-| `src/video/renderer.js` | WebGL2 렌더러 |
-| `src/video/timeline.js` | 샷 배치, 전환, 시간 → 프레임 |
+| `src/video/renderer.js` | WebGL2 렌더러. `setSource`는 그림·영상 요소를 받고, 영상은 `updateSource`로 장면마다 다시 올린다 |
+| `src/video/timeline.js` | 샷 배치, 전환, 시간 → 프레임. 그림 샷(`newShot`)과 영상 클립 샷(`newClipShot`, `kind: 'clip'`, 앞 자르기 `clipStart`·길이 `duration`) |
 | `src/video/exporter.js` | WebCodecs로 프레임 단위 인코딩 (MP4/WebM), 안 되면 실시간 녹화 |
-| `src/video/sources.js` | 이미지·깊이 불러오기와 캐시 |
+| `src/video/sources.js` | 이미지·깊이·영상 클립 불러오기와 캐시. 내보낼 때는 `seekVideos(frame)`로 정확한 시각을 찾아간 뒤 그리고, 미리보기는 `syncVideos(frame, playing)`로 맞춘다 |
 | `src/ui/` | 탭별 화면, 공용 미리보기(`stage.js`). `ai-tab.js`가 AI 영상(내 PC 연결) 탭, `character-tab.js`가 캐릭터 탭 |
 | `tests/mock-comfy.mjs`, `tests/fixtures/` | 점검용 모의 ComfyUI 서버와, 진짜 ComfyUI가 만든 3KB 영상(앞 절반 파랑·뒤 절반 주황) |
 
@@ -90,6 +93,8 @@ npm start            # http://127.0.0.1:8080
 - **전환**: `timeline.js`의 `TRANSITIONS`와 `POST_FS`의 `uTrans` 분기.
 - **이미지 엔진**: `generate({ prompt, width, height, seed, signal, onStatus, refs })`가 Blob을 돌려주는 객체를 만들어 `image-tab.js`의 엔진 선택에 연결한다. 캐릭터 기준 그림을 볼 수 있는 엔진이면 `referenceReady()`가 true를 돌려주게 하고, `refs`(Blob 배열, 프롬프트의 image 1·image 2 순서)를 받아 쓴다. 볼 수 없는 엔진은 `refs`를 무시하면 된다(프롬프트에 생김새 설명이 붙어서 온다).
 - **캐릭터가 나오는 프롬프트**: 직접 조립하지 말고 `generateImage()`(이미지)나 `castPrompt()`(그 밖)를 거친다. 이름은 번역하는 동안 `X`·`Y`·`Z`·`W`로 지키고, 번역이 이름을 빠뜨리면 앞에 덧붙인다.
+- **씬빌더에 넣을 수 있는 것**: 갤러리의 영상은 `addClipToScene(asset, { clipStart })`(`src/ui/cards.js`)로 넣는다. 클립 샷은 깊이·카메라를 쓰지 않는다(평평한 깊이 `FLAT_DEPTH`).
+- **AI 영상의 크기·길이·초안·조각 수**: `comfy-workflows.js`의 `VIDEO_SIZES`·`VIDEO_LENGTHS`·`DRAFT_SIZES`·`VIDEO_PARTS`. Wan 2.2 5B는 가로·세로가 32의 배수여야 한다. 초안 크기는 480p급 아래로 내리지 않는다(448×256은 실제 모델에서 그림이 뭉개졌다).
 - **내 PC(ComfyUI) 작업 프리셋**: `comfy-workflows.js`에 API 형식 그래프를 돌려주는 함수를 더하고, 필요한 노드·모델 파일을 `connectComfy()`의 `object_info` 목록과 `findWanModels()` 같은 확인 함수로 먼저 검사한다. 노드 이름과 입력 이름은 짐작하지 말고 ComfyUI 소스나 `/object_info` 응답으로 확인한다(선택 목록은 `[[값…], {…}]`과 `["COMBO", {options}]` 두 모양이 있다). ComfyUI(GPL-3.0)의 코드는 이 저장소에 넣지 않는다.
 - 무거운 모델은 워커에서 돌리고, 내려받은 파일은 Cache Storage에 넣어 다시 받지 않게 한다.
 - 모델이 몇 MB 수준으로 작고 라이선스가 허락하면 `vendor/models/`에 함께 싣는다(외부 저장소가 사라져도 동작). 출처·해시·변환 방법을 `tools/`에 남긴다. 내려받은 가중치(pickle)는 torch로 바로 열지 말고 제한된 unpickler로 읽는다.

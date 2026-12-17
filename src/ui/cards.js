@@ -1,7 +1,8 @@
 // 갤러리 카드, 크게 보기(라이트박스), 이미지 선택창
-import { el, bus, toast, downloadBlob } from '../lib/util.js';
-import { listAssets, thumbUrl, removeAsset, addImageAsset, getAsset } from '../lib/assets.js';
-import { state, touchDraft } from '../state.js';
+import { el, bus, toast, downloadBlob, videoFrame, makeThumb } from '../lib/util.js';
+import { listAssets, thumbUrl, removeAsset, addImageAsset, addVideoAsset, getAsset } from '../lib/assets.js';
+import { state, touchDraft, touchShots } from '../state.js';
+import { newClipShot } from '../video/timeline.js';
 import { upscaleImage, upscaleFactors } from '../engines/upscale.js';
 import { characterOfAsset } from '../lib/characters.js';
 
@@ -11,11 +12,27 @@ export function sendToVideo(assetId, slot = 'srcA') {
   bus.emit('tab:show', 'video');
 }
 
+/**
+ * 영상을 씬빌더 맨 뒤에 클립 샷으로 넣는다.
+ * @param {object} asset 갤러리의 영상
+ * @param {{clipStart?:number, quiet?:boolean}} [o] clipStart: 앞에서 잘라 낼 길이(초)
+ */
+export async function addClipToScene(asset, { clipStart = 0, quiet = false } = {}) {
+  let duration = Number(asset.meta?.duration) || 0;
+  if (!duration) duration = (await videoFrame(asset.blob, 'first')).duration;
+  if (!(duration > 0)) throw new Error('영상 길이를 읽지 못해 씬빌더에 넣을 수 없습니다');
+  const shot = newClipShot(asset.id, duration, clipStart);
+  state.shots.push(shot);
+  touchShots();
+  if (!quiet) toast('씬빌더 맨 뒤에 넣었습니다. 씬빌더 탭에서 순서와 길이를 바꾸고 한 편으로 내보낼 수 있어요.', 'ok', 5000);
+  return shot;
+}
+
 export function assetCard(asset) {
   const isVideo = asset.kind === 'video';
   const m = asset.meta || {};
   const title = isVideo
-    ? `${m.engine === 'comfy' ? 'AI 영상' : '영상'} · ${m.width || '?'}×${m.height || '?'} · ${(m.duration || 0).toFixed(1)}초${m.engine === 'comfy' && m.prompt ? ` · ${m.prompt}` : ''}`
+    ? `${m.engine === 'comfy' ? (m.draft ? 'AI 영상(초안)' : 'AI 영상') : m.source === 'upload' ? '올린 영상' : '영상'} · ${m.width || '?'}×${m.height || '?'} · ${(m.duration || 0).toFixed(1)}초${m.engine === 'comfy' && m.prompt ? ` · ${m.prompt}` : ''}`
     : (m.prompt || (m.source === 'upload' ? '업로드한 이미지' : m.source === 'snapshot' ? '영상에서 저장한 프레임' : '이미지')) + (m.upscaled ? ` · AI ${m.upscaled}배 확대` : '');
   const img = el('img', { src: thumbUrl(asset), alt: title, loading: 'lazy' });
   const ext = isVideo ? m.ext || 'mp4' : (asset.blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
@@ -30,7 +47,9 @@ export function assetCard(asset) {
       !isVideo && el('button', { class: 'btn btn-small btn-accent', onclick: () => sendToVideo(asset.id) }, '🎬 영상 만들기'),
       !isVideo && upscaleFactors(asset.width, asset.height).length > 0 &&
         el('button', { class: 'btn btn-small', dataset: { act: 'upscale' }, title: 'AI로 2배 크고 선명하게', 'aria-label': 'AI 확대', onclick: () => openLightbox(asset, { upscale: 2 }) }, '🔍'),
-      isVideo && el('button', { class: 'btn btn-small btn-accent', dataset: { act: 'continue' }, title: '이 영상의 마지막 장면을 시작 이미지로 삼아 AI 영상을 이어 만듭니다', onclick: () => bus.emit('ai:continue', asset.id) }, '⏭ 이어 만들기'),
+      isVideo && m.draft && el('button', { class: 'btn btn-small btn-accent', dataset: { act: 'final' }, title: '이 초안과 같은 프롬프트·시드·시작 그림으로 본편 크기로 다시 만듭니다', onclick: () => bus.emit('ai:final', asset.id) }, '✨ 본편 만들기'),
+      isVideo && !m.draft && el('button', { class: 'btn btn-small btn-accent', dataset: { act: 'continue' }, title: '이 영상의 마지막 장면을 시작 이미지로 삼아 AI 영상을 이어 만듭니다', onclick: () => bus.emit('ai:continue', asset.id) }, '⏭ 이어 만들기'),
+      isVideo && el('button', { class: 'btn btn-small', dataset: { act: 'to-scene' }, title: '이 영상을 씬빌더 맨 뒤에 넣습니다 (다른 영상·그림과 이어 한 편으로)', 'aria-label': '씬빌더에 넣기', onclick: () => addClipToScene(asset).catch((e) => toast(e.message, 'error', 7000)) }, '🎞'),
       el('button', { class: 'btn btn-small', title: '내려받기', 'aria-label': '내려받기', onclick: () => downloadBlob(asset.blob, `smoothie-${asset.id}.${ext}`) }, '⬇'),
       el('button', {
         class: 'btn btn-small', title: '삭제', 'aria-label': '삭제',
@@ -108,6 +127,7 @@ export function openLightbox(asset, opts = {}) {
     !isVideo && el('button', { class: 'btn btn-small btn-accent', onclick: () => { close(); sendToVideo(asset.id); } }, '🎬 영상 만들기'),
     !isVideo && el('button', { class: 'btn btn-small', dataset: { act: 'ai' }, title: '이 그림을 시작 이미지로 삼아 내 PC에서 AI 영상을 만듭니다', onclick: () => { close(); bus.emit('ai:start', asset.id); } }, '🧠 AI 영상'),
     isVideo && el('button', { class: 'btn btn-small btn-accent', title: '마지막 장면에서 이어 만들기', onclick: () => { close(); bus.emit('ai:continue', asset.id); } }, '⏭ 이어 만들기'),
+    isVideo && el('button', { class: 'btn btn-small', title: '씬빌더 맨 뒤에 넣기', onclick: () => { close(); addClipToScene(asset).catch((e) => toast(e.message, 'error', 7000)); } }, '🎞 씬빌더에 넣기'),
     upBtns,
     cancelBtn,
     el('button', { class: 'btn btn-small lightbox-close', onclick: close }, '닫기')
@@ -122,29 +142,44 @@ export function openLightbox(asset, opts = {}) {
   if (opts.upscale && factors.includes(opts.upscale)) runUpscale(opts.upscale);
 }
 
+/** 올린 영상 파일을 갤러리에 넣는다. 첫 장면을 작은 그림으로 쓰고 크기·길이를 적어 둔다. */
+async function importVideo(file) {
+  const f = await videoFrame(file, 'first');
+  if (!(f.duration > 0)) throw new Error('길이를 읽지 못했습니다');
+  const ext = (file.name.match(/\.(\w+)$/)?.[1] || file.type.split('/')[1] || 'mp4').toLowerCase();
+  return addVideoAsset(file, await makeThumb(f.canvas), { width: f.width, height: f.height, duration: f.duration, ext, source: 'upload', name: file.name });
+}
+
+/** 올린 파일(그림·영상)을 갤러리에 넣는다 */
 export async function importFiles(files) {
   const added = [];
   for (const f of files) {
-    if (!f.type.startsWith('image/')) continue;
+    const isVideo = f.type.startsWith('video/');
+    if (!isVideo && !f.type.startsWith('image/')) continue;
     try {
-      added.push(await addImageAsset(f, { source: 'upload', name: f.name }));
+      added.push(isVideo ? await importVideo(f) : await addImageAsset(f, { source: 'upload', name: f.name }));
     } catch {
-      toast(`${f.name}: 이미지를 읽지 못했습니다`, 'error');
+      toast(isVideo ? `${f.name}: 이 브라우저가 읽지 못하는 영상입니다 (MP4·WebM을 권합니다)` : `${f.name}: 이미지를 읽지 못했습니다`, 'error', 6000);
     }
   }
   return added;
 }
 
 /** 갤러리에서 이미지 한 장을 고르는 창. 고른 asset id (취소 시 null) 를 돌려준다. */
-export function pickImage(title = '이미지 선택') {
+export const pickImage = (title = '이미지 선택') => pickAsset(title, 'image');
+/** 갤러리에서 영상 하나를 고르는 창 */
+export const pickVideo = (title = '영상 선택') => pickAsset(title, 'video');
+
+function pickAsset(title, kind) {
+  const isVideo = kind === 'video';
   return new Promise(async (resolve) => {
     const done = (id) => { box.remove(); document.removeEventListener('keydown', onKey); resolve(id); };
     const onKey = (e) => e.key === 'Escape' && done(null);
     const grid = el('div', { class: 'picker-grid' });
     const file = el('input', {
-      type: 'file', accept: 'image/*', hidden: true,
+      type: 'file', accept: isVideo ? 'video/*' : 'image/*', hidden: true,
       onchange: async () => {
-        const [a] = await importFiles(file.files);
+        const [a] = (await importFiles(file.files)).filter((x) => x.kind === kind);
         if (a) done(a.id);
       },
     });
@@ -161,12 +196,14 @@ export function pickImage(title = '이미지 선택') {
     );
     document.addEventListener('keydown', onKey);
     document.body.append(box);
-    grid.append(el('button', { class: 'picker-tile picker-upload', onclick: () => file.click() }, el('span', {}, '＋'), '내 이미지 올리기'));
-    const images = (await listAssets()).filter((a) => a.kind === 'image');
-    for (const a of images) {
-      grid.append(el('button', { class: 'picker-tile', dataset: { id: a.id }, title: a.meta?.prompt || '', onclick: () => done(a.id) }, el('img', { src: thumbUrl(a), alt: a.meta?.prompt || '이미지', loading: 'lazy' })));
+    grid.append(el('button', { class: 'picker-tile picker-upload', onclick: () => file.click() }, el('span', {}, '＋'), isVideo ? '내 영상 올리기' : '내 이미지 올리기'));
+    const items = (await listAssets()).filter((a) => a.kind === kind);
+    for (const a of items) {
+      const label = isVideo ? `${a.meta?.prompt || a.meta?.name || '영상'} · ${(a.meta?.duration || 0).toFixed(1)}초` : a.meta?.prompt || '';
+      grid.append(el('button', { class: 'picker-tile', dataset: { id: a.id }, title: label, onclick: () => done(a.id) },
+        el('img', { src: thumbUrl(a), alt: label || '이미지', loading: 'lazy' }), isVideo ? el('span', { class: 'play-badge' }, '▶') : null));
     }
-    if (!images.length) grid.append(el('p', { class: 'hint picker-hint' }, '아직 이미지가 없어요. 이미지 탭에서 만들거나 직접 올려 보세요.'));
+    if (!items.length) grid.append(el('p', { class: 'hint picker-hint' }, isVideo ? '아직 영상이 없어요. AI 영상 탭에서 만들거나, 가지고 있는 영상 파일을 올려 보세요.' : '아직 이미지가 없어요. 이미지 탭에서 만들거나 직접 올려 보세요.'));
   });
 }
 

@@ -641,7 +641,7 @@ await step('캐릭터: 이름 규칙·로마자 표기·@이름 찾기가 맞다
     const list = [{ id: 'a', name: '몽이' }, { id: 'b', name: '몽이짱' }, { id: 'c', name: 'Max' }];
     return {
       roman: ['몽이', '달이', '하루', '한별', 'Max2', '!!'].map(c.romanize),
-      bad: ['', '후 니', '@몽이', '가'.repeat(13)].map((n) => !!c.nameProblem(n)),
+      bad: ['', '몽 이', '@몽이', '가'.repeat(13)].map((n) => !!c.nameProblem(n)),
       ok: c.nameProblem('몽이'),
       found: [
         c.findMentions('@몽이짱이 @몽이를 본다', list).map((x) => x.name),
@@ -668,7 +668,7 @@ await step('캐릭터 탭: 만들고, 고치고, 지우고, 새로 고쳐도 남
   assert(await page.isVisible('#tab-character'), '안내 단추가 캐릭터 탭으로 데려가지 않음');
   assert((await page.textContent('#char-list')).includes('캐릭터를 만들어 두면'), '빈 보관함 안내가 없음');
   // 이름 규칙을 바로 알려 준다
-  await page.fill('#char-name', '후 니');
+  await page.fill('#char-name', '몽 이');
   assert((await page.textContent('#char-name-hint')).includes('띄어쓰기') && (await page.locator('#char-name-hint.warn').count()) === 1, '잘못된 이름을 알려 주지 않음');
   await page.fill('#char-name', '몽이');
   const hint = await page.textContent('#char-name-hint');
@@ -957,6 +957,285 @@ await step('AI 영상: @캐릭터를 쓰면 기준 그림으로 첫 장면을 �
   await waitToast(/생김새 설명만으로 만듭니다/);
   await aiIdle();
   assert(mock.state.prompts.length === jobs2 + 1 && !nodeOf(lastJob(), 'LoadImage'), '기준 그림 모델이 없을 때의 흐름이 예상과 다름');
+});
+
+// ── 영상 고도화: 씬빌더의 영상 클립, 초안, 길게 만들기
+const FIXTURE_CLIP = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'comfy-clip.mp4');
+const isBlue = (c) => c[2] > c[0] + 40;
+const isOrange = (c) => c[0] > c[2] + 40;
+const far = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]) > 60;
+const resetShots = () => page.evaluate(async () => {
+  const { state, touchShots } = await import('./src/state.js');
+  state.shots = [];
+  touchShots();
+});
+// 영상 클립이 든 타임라인에서 t초의 화면 평균색. 클립은 장면을 찾는 데 시간이 걸리므로 다 찾을 때까지 기다렸다가 읽는다.
+const clipFrame = (t) => page.evaluate(async (t) => {
+  const st = window.__smoothie.stage;
+  st.pause();
+  await st.refresh();
+  st.seek(t);
+  for (let i = 0; i < 300; i++) {
+    if ([...st.sources.videos.values()].every((r) => r.want == null && !r.el.seeking)) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  st.draw();
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 36;
+  const x = c.getContext('2d');
+  x.drawImage(st.canvas, 0, 0, 64, 36);
+  const d = x.getImageData(0, 0, 64, 36).data;
+  const sum = [0, 0, 0];
+  for (let i = 0; i < d.length; i += 4) { sum[0] += d[i]; sum[1] += d[i + 1]; sum[2] += d[i + 2]; }
+  return sum.map((v) => Math.round(v / (d.length / 4)));
+}, t);
+const setField = async (sel, value) => {
+  await page.fill(sel, String(value));
+  await page.dispatchEvent(sel, 'change');
+};
+const shotsNow = () => page.evaluate(() => window.__smoothie.state.shots.map((s) => ({ kind: s.kind, srcA: s.srcA, duration: s.duration, clipStart: s.clipStart, clipLength: s.clipLength })));
+const stageTotal = () => page.evaluate(() => window.__smoothie.stage.total());
+
+await step('씬빌더: 영상 클립을 올려 넣고 자르고, 그림 샷과 이어 한 편으로 내보낸다', async () => {
+  await resetShots();
+  // 가지고 있는 영상 파일을 갤러리에 올린다 (진짜 ComfyUI가 만든 1초짜리: 앞 절반 파랑, 뒤 절반 주황)
+  await page.click('.tabs button[data-tab=gallery]');
+  await page.setInputFiles('#gallery-file', FIXTURE_CLIP);
+  await waitToast(/1개를 갤러리에 추가했습니다/);
+  const up = await newestAsset('video');
+  assert(up.meta.source === 'upload' && up.meta.width === 320 && up.meta.height === 192 && Math.abs(up.meta.duration - 1) < 0.1 && up.meta.ext === 'mp4', '올린 영상 정보가 예상과 다름: ' + JSON.stringify(up.meta));
+  assert(up.corner[2] > 150 && up.corner[0] < 90, '올린 영상의 작은 그림이 첫 장면(파랑)이 아님: ' + up.corner);
+  // 카드의 단추로 씬빌더 맨 뒤에 넣는다
+  await page.click(`#gallery-grid .card[data-id="${up.id}"] [data-act="to-scene"]`);
+  await waitToast(/씬빌더 맨 뒤에 넣었습니다/);
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForSelector('#shot-strip .shot-card.shot-clip');
+  assert(Math.abs((await stageTotal()) - up.meta.duration) < 0.01, '클립 길이가 영상 길이와 다름: ' + (await stageTotal()));
+  assert((await page.locator('#shot-strip .shot-card.shot-clip').textContent()).includes('영상 클립'), '클립 카드에 영상 클립이라고 적히지 않음');
+  // 미리보기는 영상의 그 시각 장면을 보여 준다
+  const early = await clipFrame(0.2);
+  const late = await clipFrame(0.8);
+  assert(isBlue(early) && isOrange(late), `미리보기가 영상의 제 시각을 보여 주지 않음: 0.2초 ${early} · 0.8초 ${late}`);
+  // 앞에서 자르기: 0.6초를 잘라 내면 남은 0.4초는 모두 주황이다
+  const card = '#shot-strip .shot-card.shot-clip';
+  await setField(`${card} [data-field="clipStart"]`, 0.6);
+  await page.waitForFunction(() => Math.abs(window.__smoothie.stage.total() - 0.4) < 0.05);
+  const cut = await clipFrame(0.1);
+  assert(isOrange(cut), '앞을 잘라 낸 뒤 첫 장면이 주황이 아님: ' + cut);
+  // 영상보다 길게는 늘릴 수 없다. 자르기를 되돌리면 끝 지점은 그대로 두고 앞이 늘어난다
+  await setField(`${card} [data-field="duration"]`, 9);
+  await page.waitForFunction(() => Math.abs(window.__smoothie.stage.total() - 0.4) < 0.05);
+  await setField(`${card} [data-field="clipStart"]`, 0);
+  await page.waitForFunction((d) => Math.abs(window.__smoothie.stage.total() - d) < 0.01, up.meta.duration);
+  assert(isBlue(await clipFrame(0.2)), '자르기를 되돌린 뒤 앞 장면이 돌아오지 않음');
+  // 그림 샷을 뒤에 붙인다. 크로스페이드로 바꾸면 클립의 끝과 그림이 섞인다
+  await page.evaluate(async (img) => {
+    const { state, touchShots } = await import('./src/state.js');
+    const { newShot } = await import('./src/video/timeline.js');
+    state.shots.push(newShot({ srcA: img, cameras: ['dolly-in'], duration: 1, transition: 'cut' }));
+    touchShots();
+  }, imgA);
+  await page.waitForFunction(() => document.querySelectorAll('#shot-strip .shot-card').length === 2);
+  const picture = await clipFrame(1.5);
+  assert(far(picture, early) && far(picture, late), '그림 샷이 클립과 구분되지 않음: ' + picture);
+  await page.selectOption('#shot-strip .shot-card:nth-child(2) select', 'fade');
+  await page.waitForFunction(() => Math.abs(window.__smoothie.stage.total() - 1.5) < 0.05);
+  const mixed = await clipFrame(0.75);
+  assert(far(mixed, late) && far(mixed, picture), `전환 구간에서 클립과 그림이 섞이지 않음: ${mixed} (클립 ${late}, 그림 ${picture})`);
+  await page.selectOption('#shot-strip .shot-card:nth-child(2) select', 'cut');
+  await page.waitForFunction(() => Math.abs(window.__smoothie.stage.total() - 2) < 0.05);
+  // 한 편으로 내보낸다. 파일 속 장면도 제 시각에 있어야 한다
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 180000 }), page.click('#scene-export')]);
+  const file = path.join(TMP, 'clip-' + dl.suggestedFilename());
+  await dl.saveAs(file);
+  assert(magic(file) !== 'unknown' && fs.statSync(file).size > 8000, '내보낸 파일이 올바르지 않음');
+  const info = probeFrames(file);
+  if (info) assert(info.n === 48 && info.w === 854 && info.h === 480, `프레임/크기 불일치: ${JSON.stringify(info)}`);
+  const out = await page.evaluate(async (times) => {
+    const a = (await (await import('./src/lib/assets.js')).listAssets()).find((x) => x.kind === 'video');
+    const v = document.createElement('video');
+    v.muted = true;
+    v.src = URL.createObjectURL(a.blob);
+    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('내보낸 영상을 읽지 못함')); });
+    const colors = [];
+    for (const t of times) {
+      await new Promise((res) => { v.onseeked = res; v.currentTime = t; });
+      const c = new OffscreenCanvas(64, 36);
+      const x = c.getContext('2d');
+      x.drawImage(v, 0, 0, 64, 36);
+      const d = x.getImageData(0, 0, 64, 36).data;
+      const sum = [0, 0, 0];
+      for (let i = 0; i < d.length; i += 4) { sum[0] += d[i]; sum[1] += d[i + 1]; sum[2] += d[i + 2]; }
+      colors.push(sum.map((n) => Math.round(n / (d.length / 4))));
+    }
+    return { colors, meta: a.meta };
+  }, [0.25, 0.75, 1.5]);
+  assert(isBlue(out.colors[0]) && isOrange(out.colors[1]) && far(out.colors[2], out.colors[0]) && far(out.colors[2], out.colors[1]), '내보낸 영상의 장면 순서가 예상과 다름: ' + JSON.stringify(out.colors));
+  assert(out.meta.shots === 2 && out.meta.clips === 1 && Math.abs(out.meta.duration - 2) < 0.05, '내보낸 영상 기록이 예상과 다름: ' + JSON.stringify(out.meta));
+  console.log(`    → 미리보기 0.2초 ${early} · 0.8초 ${late} / 내보낸 파일 ${JSON.stringify(out.colors)}`);
+  // 새로 고쳐도 클립 샷이 남아 있고 다시 보인다
+  await page.waitForTimeout(400);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.state);
+  await mockTranslator();
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForSelector('#shot-strip .shot-card.shot-clip');
+  const kept = await shotsNow();
+  assert(kept.length === 2 && kept[0].kind === 'clip' && kept[0].srcA === up.id && kept[1].kind === 'image', '새로 고친 뒤 샷이 예상과 다름: ' + JSON.stringify(kept));
+  assert(isBlue(await clipFrame(0.2)), '새로 고친 뒤 클립이 보이지 않음');
+  // 이어가기: 영상 클립 뒤에서 누르면 클립의 마지막 장면(주황)이 그림 샷으로 붙는다
+  await page.evaluate(async () => {
+    const { state, touchShots } = await import('./src/state.js');
+    state.shots.length = 1;
+    touchShots();
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#shot-strip .shot-card').length === 1);
+  await page.click('#scene-extend');
+  await page.waitForFunction(() => document.querySelectorAll('#shot-strip .shot-card').length === 2);
+  const snap = await newestAsset('image');
+  assert(snap.meta.source === 'snapshot' && snap.corner[0] > snap.corner[2] + 40, '이어가기가 클립의 마지막 장면을 쓰지 않음: ' + JSON.stringify(snap.meta) + ' ' + snap.corner);
+  // 영상 고르는 창: 갤러리의 영상만 보이고, 고르면 맨 뒤에 붙는다
+  await page.click('#scene-add-clip');
+  await page.waitForSelector(`.picker .picker-tile[data-id="${up.id}"]`);
+  const kinds = await page.evaluate(async () => {
+    const all = await (await import('./src/lib/assets.js')).listAssets();
+    return [...document.querySelectorAll('.picker .picker-tile[data-id]')].map((t) => all.find((a) => a.id === t.dataset.id)?.kind);
+  });
+  assert(kinds.length > 0 && kinds.every((k) => k === 'video'), '영상 고르는 창에 영상이 아닌 것이 섞임: ' + kinds.join(','));
+  await page.click(`.picker .picker-tile[data-id="${up.id}"]`);
+  await page.waitForFunction(() => document.querySelectorAll('#shot-strip .shot-card').length === 3);
+  const after = await shotsNow();
+  assert(after[2].kind === 'clip' && after[2].srcA === up.id, '고른 영상이 맨 뒤에 붙지 않음: ' + JSON.stringify(after));
+});
+
+// 그리는 횟수 칸은 접혀 있는 「고급 설정」 안에 있어서, 펼치지 않고 값만 넣는다
+const setSteps = (n) => page.evaluate((n) => { document.querySelector('#ai-steps').value = n; }, n);
+const aiReady = async () => {
+  mock.state.models = true;
+  await page.click('.tabs button[data-tab=ai]');
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => document.querySelectorAll('#ai-models li.ok').length === 3);
+  await page.click('#ai-mode [data-id="wan"]');
+  await page.evaluate((id) => window.__smoothie.bus.emit('ai:start', id), imgA);
+  await page.waitForFunction(() => !document.querySelector('#ai-start img').hidden);
+};
+
+await step('AI 영상: 초안으로 먼저 보고, 마음에 드는 것만 본편으로 다시 만든다', async () => {
+  await aiReady();
+  await page.fill('#ai-prompt', '소녀가 손을 흔든다');
+  await page.click('#ai-size [data-id="port"]');
+  await page.click('#ai-length [data-id="97"]');
+  await setSteps(24);
+  await page.fill('#ai-seed', '777');
+  await page.check('#ai-draft');
+  // 이미 작은 크기를 골랐으면 더 줄이지 않고 횟수만 줄인다고 알린다 (448×256까지 줄이면 실제 모델에서 그림이 뭉개졌다)
+  await page.click('#ai-size [data-id="land-s"]');
+  assert(/고른 크기\(832×480\)가 이미 작아서/.test(await aiText('#ai-draft-hint')), '작은 크기의 초안 안내가 예상과 다름: ' + (await aiText('#ai-draft-hint')));
+  await page.click('#ai-size [data-id="port"]');
+  assert((await aiText('#ai-draft-hint')).includes('작게(480×832)'), '초안 크기를 알려 주지 않음: ' + (await aiText('#ai-draft-hint')));
+  assert(await page.locator('#ai-parts button').evaluateAll((bs) => bs.every((b) => b.disabled)), '초안일 때 길게 만들기를 막지 않음');
+  await page.click('#ai-go');
+  await waitText('#ai-status', /초안 완료!/, 30000);
+  const lat = nodeOf(lastJob(), 'Wan22ImageToVideoLatent').inputs;
+  const ks = nodeOf(lastJob(), 'KSampler').inputs;
+  assert(lat.width === 480 && lat.height === 832 && lat.length === 97 && ks.steps === 12 && ks.seed === 777, '초안의 크기·횟수가 예상과 다름: ' + JSON.stringify({ lat, steps: ks.steps, seed: ks.seed }));
+  const small = pngSize(mock.state.uploads.at(-1).bytes);
+  assert(small.w === 480 && small.h === 832, `시작 이미지를 초안 크기에 맞추지 않음: ${small.w}×${small.h}`);
+  const d = await newestAsset('video');
+  assert(d.meta.draft?.size === 'port' && d.meta.draft.steps === 24 && d.meta.frames === 97 && d.meta.steps === 12 && d.meta.seed === 777 && d.meta.startFrom === imgA, '초안 기록이 예상과 다름: ' + JSON.stringify(d.meta));
+  const dcard = `#ai-results .card[data-id="${d.id}"]`;
+  assert((await page.locator(`${dcard} [data-act="final"]`).count()) === 1 && (await page.locator(`${dcard} [data-act="continue"]`).count()) === 0, '초안 카드의 단추가 예상과 다름');
+  assert((await page.locator(`${dcard} .card-title`).textContent()).startsWith('AI 영상(초안)'), '초안이라고 적히지 않음');
+  // 화면 값을 다른 것으로 바꿔 놓아도, 「본편 만들기」는 초안의 프롬프트·시드·시작 그림과 처음 골랐던 크기로 만든다
+  await page.fill('#ai-prompt', '다른 장면');
+  await page.click('#ai-size [data-id="land-s"]');
+  await page.click('#ai-length [data-id="49"]');
+  await page.fill('#ai-seed', '1');
+  await page.click('#ai-start-clear');
+  const jobs = mock.state.prompts.length;
+  await page.click(`${dcard} [data-act="final"]`);
+  await waitText('#ai-status', /^완료! 갤러리에 저장했습니다/, 30000);
+  assert(mock.state.prompts.length === jobs + 1, '본편은 한 번만 만들어야 함');
+  const lat2 = nodeOf(lastJob(), 'Wan22ImageToVideoLatent').inputs;
+  const ks2 = nodeOf(lastJob(), 'KSampler').inputs;
+  assert(lat2.width === 704 && lat2.height === 1280 && lat2.length === 97 && ks2.steps === 24 && ks2.seed === 777, '본편의 크기·횟수·시드가 예상과 다름: ' + JSON.stringify({ lat2, steps: ks2.steps, seed: ks2.seed }));
+  assert(lastJob()[ks2.positive[0]].inputs.text === 'A small boat on the sea at sunset' && (await page.inputValue('#ai-prompt')) === '소녀가 손을 흔든다', '본편이 초안의 프롬프트를 쓰지 않음: ' + (await page.inputValue('#ai-prompt')));
+  const big = pngSize(mock.state.uploads.at(-1).bytes);
+  assert(big.w === 704 && big.h === 1280 && mock.state.uploads.at(-1).name === `smoothie-${imgA}.png`, `본편이 초안의 시작 그림을 본편 크기로 보내지 않음: ${mock.state.uploads.at(-1).name} ${big.w}×${big.h}`);
+  const f = await newestAsset('video');
+  assert(f.meta.finalOf === d.id && !f.meta.draft && f.meta.seed === 777, '본편 기록이 예상과 다름: ' + JSON.stringify(f.meta));
+  assert((await page.locator(`#ai-results .card[data-id="${f.id}"] [data-act="continue"]`).count()) === 1, '본편 카드에 이어 만들기가 없음');
+  assert(await page.isChecked('#ai-draft'), '본편을 만든 뒤 초안 설정이 바뀜');
+  await page.uncheck('#ai-draft');
+  assert(await page.locator('#ai-parts button').evaluateAll((bs) => bs.every((b) => !b.disabled)), '초안을 끄면 길게 만들기를 다시 쓸 수 있어야 함');
+});
+
+await step('AI 영상: 길게 만들기는 끝 장면에서 이어 만들어 씬빌더에 차례로 넣는다', async () => {
+  await resetShots();
+  await aiReady();
+  await setTranslations({ '소녀가 걷는다': 'A girl walks', '소녀가 멈춰서 하늘을 본다': 'The girl stops and looks at the sky' });
+  await page.fill('#ai-prompt', '소녀가 걷는다\n소녀가 멈춰서 하늘을 본다');
+  await page.click('#ai-size [data-id="land-s"]');
+  await page.click('#ai-length [data-id="49"]');
+  await setSteps(20);
+  await page.fill('#ai-seed', '500');
+  await page.click('#ai-parts [data-id="3"]');
+  assert((await aiText('#ai-parts-hint')).includes('약 6초'), '전체 길이를 알려 주지 않음: ' + (await aiText('#ai-parts-hint')));
+  const jobs = mock.state.prompts.length;
+  const ups = mock.state.uploads.length;
+  await page.click('#ai-go');
+  await waitText('#ai-status', /조각 2\/3 · /, 30000);
+  await waitText('#ai-status', /완료! 3조각\(약 3초\)을 갤러리에 저장하고 씬빌더에 차례로 넣었습니다/, 60000);
+  await aiIdle();
+  const made = mock.state.prompts.slice(jobs).map((p) => p.workflow);
+  assert(made.length === 3, `작업을 세 번 보내야 함: ${made.length}번`);
+  const texts = made.map((wf) => wf[nodeOf(wf, 'KSampler').inputs.positive[0]].inputs.text);
+  assert(texts.join(' | ') === 'A girl walks | The girl stops and looks at the sky | The girl stops and looks at the sky', '조각마다 제 줄의 프롬프트를 쓰지 않음: ' + texts.join(' | '));
+  assert(made.map((wf) => nodeOf(wf, 'KSampler').inputs.seed).join() === '500,501,502', '조각마다 시드가 하나씩 늘지 않음');
+  // 둘째 조각부터는 앞 조각의 마지막 장면(주황)이 시작 이미지로 올라간다
+  const chain = await page.evaluate(async () => {
+    const all = await (await import('./src/lib/assets.js')).listAssets();
+    const vids = all.filter((a) => a.kind === 'video' && a.meta?.chain).slice(0, 3).reverse();
+    const joints = all.filter((a) => a.kind === 'image' && a.meta?.note === '길게 만들기 이음 장면').slice(0, 2).reverse();
+    const corner = async (a) => {
+      const bmp = await createImageBitmap(a.blob);
+      const c = new OffscreenCanvas(bmp.width, bmp.height);
+      const x = c.getContext('2d');
+      x.drawImage(bmp, 0, 0);
+      return Array.from(x.getImageData(4, 4, 1, 1).data.slice(0, 3));
+    };
+    return {
+      vids: vids.map((v) => ({ id: v.id, chain: v.meta.chain, startFrom: v.meta.startFrom, prompt: v.meta.prompt })),
+      joints: await Promise.all(joints.map(async (j) => ({ id: j.id, from: j.meta.from, corner: await corner(j) }))),
+    };
+  });
+  assert(chain.vids.length === 3 && chain.vids.every((v, i) => v.chain.index === i && v.chain.total === 3 && v.chain.id === chain.vids[0].chain.id), '조각 기록이 예상과 다름: ' + JSON.stringify(chain.vids));
+  assert(chain.vids[0].prompt === '소녀가 걷는다' && chain.vids[2].prompt === '소녀가 멈춰서 하늘을 본다', '조각의 프롬프트 기록이 예상과 다름');
+  assert(chain.joints.length === 2 && chain.joints[0].from === chain.vids[0].id && chain.joints[1].from === chain.vids[1].id && chain.joints.every((j) => j.corner[0] > j.corner[2] + 40), '이음 장면이 앞 조각의 마지막 장면이 아님: ' + JSON.stringify(chain.joints));
+  const names = mock.state.uploads.slice(ups).map((u) => u.name);
+  assert(names.join() === [`smoothie-${imgA}.png`, `smoothie-${chain.joints[0].id}.png`, `smoothie-${chain.joints[1].id}.png`].join(), '조각마다 올린 시작 이미지가 예상과 다름: ' + names.join());
+  assert(chain.vids[1].startFrom === chain.joints[0].id && chain.vids[2].startFrom === chain.joints[1].id, '조각의 시작 이미지 기록이 이음 장면이 아님');
+  // 씬빌더에 차례로 들어가고, 둘째부터는 겹치는 첫 장면(1/24초)을 잘라 낸다
+  const shots = await shotsNow();
+  assert(shots.length === 3 && shots.every((s, i) => s.kind === 'clip' && s.srcA === chain.vids[i].id), '씬빌더에 조각이 차례로 들어가지 않음: ' + JSON.stringify(shots));
+  assert(shots[0].clipStart === 0 && Math.abs(shots[1].clipStart - 1 / 24) < 1e-6 && Math.abs(shots[2].clipStart - 1 / 24) < 1e-6, '이음 장면을 잘라 내지 않음: ' + shots.map((s) => s.clipStart).join());
+  const total = await stageTotal();
+  assert(Math.abs(total - (shots[0].clipLength * 3 - 2 / 24)) < 0.01, '이어 붙인 전체 길이가 예상과 다름: ' + total);
+  // 끝나면 시작 이미지 칸은 처음 고른 그림으로 돌아온다
+  const slot = await page.evaluate(async (id) => (await (await import('./src/lib/assets.js')).thumbUrlById(id)) === document.querySelector('#ai-start img').src, imgA);
+  assert(slot, '끝난 뒤 시작 이미지 칸이 처음 그림으로 돌아오지 않음');
+  // 도중에 취소하면: 끝난 조각은 갤러리에 남고, 씬빌더는 건드리지 않는다
+  const jobs2 = mock.state.prompts.length;
+  await page.click('#ai-go');
+  for (let i = 0; i < 400 && mock.state.prompts.length < jobs2 + 2; i++) await new Promise((r) => setTimeout(r, 25));
+  mock.state.pollsBeforeDone = 100000; // 둘째 조각이 끝나지 않게 붙잡아 둔다
+  assert(mock.state.prompts.length === jobs2 + 2, '둘째 조각이 시작되지 않음');
+  await page.click('#ai-cancel');
+  await waitText('#ai-status', /취소했습니다\. 끝난 조각 1개는 갤러리에 있습니다/);
+  mock.state.pollsBeforeDone = 2;
+  await aiIdle();
+  assert((await shotsNow()).length === 3, '취소했는데 씬빌더가 바뀜');
+  await page.click('#ai-parts [data-id="1"]');
 });
 
 if (REAL_COMFY) {

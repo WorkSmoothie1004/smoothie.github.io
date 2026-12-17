@@ -210,6 +210,24 @@ input[type="range"] { accent-color: var(--berry); width: 100%; }
 .shot-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .shot-card .mini-field { flex-direction: row; align-items: center; gap: 6px; }
 .shot-card .mini-field input { width: 70px; }
+/* 씬빌더의 소리 칸 */
+.audio-panel { max-width: 980px; width: 100%; margin: 4px auto 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.audio-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.audio-head h3 { margin: 0; font-size: 14px; }
+.audio-head .hint { flex: 1 1 260px; }
+.audio-list { display: flex; flex-direction: column; gap: 6px; }
+.audio-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--line); border-radius: 10px; }
+.audio-row .mini-field { flex-direction: row; align-items: center; gap: 6px; min-width: 0; }
+.audio-row .mini-field input { width: 74px; }
+.audio-name { font-size: 13px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audio-missing .audio-name { color: var(--muted); }
+.audio-late { color: var(--mango); }
+.audio-empty { margin: 0; }
+.check-field { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
+.lightbox-audio { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.lightbox-audio img { max-width: 420px; width: 100%; border-radius: 10px; }
+.lightbox-audio audio { width: min(420px, 100%); }
+.picker-label { position: absolute; left: 6px; right: 6px; bottom: 6px; font-size: 11px; color: #fff; background: rgba(0, 0, 0, 0.55); border-radius: 6px; padding: 2px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shot-btns { flex-wrap: wrap !important; }
 .shot-btns .btn { padding: 4px 7px; }
 

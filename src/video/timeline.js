@@ -31,11 +31,19 @@ export function newShot(partial = {}) {
     fxAmount: 1,
     transition: 'cut',
     transDur: 0.6,
+    volume: 1, // 영상 클립에 든 소리의 크기 (0 = 끔). 그림 샷에는 쓰이지 않는다
     ...partial,
   };
 }
 
 export const cloneShot = (s) => ({ ...s, id: uid('shot'), cameras: [...s.cameras], fx: [...s.fx] });
+
+/**
+ * 씬빌더에 얹는 소리(음악·목소리) 한 줄. 영상 위에 겹쳐 나고, 영상이 끝나면 함께 끝난다.
+ * @param {string} asset 갤러리의 소리 id
+ * start: 타임라인의 몇 초부터 날지 · volume: 크기(1 = 원래 크기) · loop: 영상이 끝날 때까지 되풀이
+ */
+export const newTrack = (asset, partial = {}) => ({ id: uid('trk'), asset, start: 0, volume: 0.8, loop: false, ...partial });
 
 /** 영상 클립 샷에서 쓸 수 있는 가장 짧은 길이(초) */
 export const CLIP_MIN = 0.3;

@@ -1,12 +1,13 @@
 // 씬빌더 탭: 여러 샷을 이어 붙여 한 편의 영상으로 만든다.
-import { el, bus, toast, fmtTime } from '../lib/util.js';
+import { el, bus, toast, fmtTime, clamp } from '../lib/util.js';
 import { CAMERA_BY_ID } from '../video/camera.js';
 import { TRANSITIONS, CLIP_MIN, layout, cloneShot, newShot, fitClip } from '../video/timeline.js';
-import { state, touchShots, touchDraft } from '../state.js';
+import { state, touchShots, touchDraft, touchAudio } from '../state.js';
 import { thumbUrlById, getAsset } from '../lib/assets.js';
+import { audioOf } from '../video/audio.js';
 import { stage } from './stage.js';
 import { outputControls } from './video-tab.js';
-import { pickVideo, addClipToScene } from './cards.js';
+import { pickVideo, pickAudio, addClipToScene, addTrackToScene } from './cards.js';
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -33,6 +34,25 @@ export function initSceneTab(root) {
     },
   }, '모두 지우기');
 
+  // 소리 칸: 영상 위에 얹는 음악·목소리
+  const audioList = el('div', { class: 'audio-list', id: 'audio-list' });
+  const audioBtn = el('button', {
+    class: 'btn', id: 'scene-add-audio', title: '갤러리의 소리 파일(음악·목소리)을 영상 위에 얹습니다',
+    onclick: async () => {
+      const id = await pickAudio('씬빌더에 얹을 소리 선택');
+      const asset = id && (await getAsset(id));
+      if (asset) addTrackToScene(asset, { quiet: true });
+    },
+  }, '＋ 소리 얹기');
+  const audioPanel = el(
+    'section',
+    { class: 'audio-panel', id: 'scene-audio', 'aria-label': '소리' },
+    el('div', { class: 'audio-head' }, el('h3', {}, '🎵 소리'),
+      el('span', { class: 'hint' }, '음악·목소리 파일을 영상 위에 얹습니다. 영상 클립에 든 소리와 함께 섞여 내보내지고, 영상이 끝나면 소리도 함께 끝납니다.'),
+      el('span', { class: 'spacer' }), audioBtn),
+    audioList
+  );
+
   root.append(
     el(
       'section',
@@ -40,7 +60,8 @@ export function initSceneTab(root) {
       el('div', { class: 'content-head' }, el('h2', {}, '씬빌더'), summary),
       stageHost,
       el('div', { class: 'action-bar' }, outputControls(), el('div', { class: 'row actions' }, clearBtn, clipBtn, extendBtn, exportBtn)),
-      strip
+      strip,
+      audioPanel
     )
   );
 
@@ -110,6 +131,14 @@ export function initSceneTab(root) {
             touchShots();
           },
         });
+        // 클립에 소리가 들어 있으면(풀어 봐야 안다) 크기를 정하는 칸을 보여 준다
+        const vol = isClip && el('input', {
+          type: 'number', min: 0, max: 150, step: 5, value: Math.round((shot.volume ?? 1) * 100), 'aria-label': `샷 ${i + 1} 소리 크기(%)`, dataset: { field: 'volume' },
+          title: '이 영상에 든 소리의 크기입니다. 0이면 끕니다',
+          onchange: () => { shot.volume = clamp((Number(vol.value) || 0) / 100, 0, 1.5); touchShots(); },
+        });
+        const volRow = vol && el('div', { class: 'row tight', hidden: true, dataset: { role: 'clip-volume' } }, el('label', { class: 'mini-field' }, el('span', {}, '🔊 소리(%)'), vol));
+        if (volRow) audioOf(shot.srcA).then((buf) => { volRow.hidden = !buf; });
         const trans = el('select', { 'aria-label': `샷 ${i + 1} 전환 효과`, onchange: () => { shot.transition = trans.value; touchShots(); } }, TRANSITIONS.map((t) => el('option', { value: t.id }, t.name)));
         trans.value = shot.transition;
         return el(
@@ -124,6 +153,7 @@ export function initSceneTab(root) {
           el('p', { class: 'shot-name', title: names }, names),
           el('div', { class: 'row tight' }, el('label', { class: 'mini-field' }, el('span', {}, '초'), dur)),
           cut ? el('div', { class: 'row tight' }, el('label', { class: 'mini-field' }, el('span', {}, '앞 자르기(초)'), cut)) : null,
+          volRow || null,
           el('div', { class: 'row tight shot-btns' },
             el('button', { class: 'btn btn-small', title: '앞으로', 'aria-label': '앞으로 이동', disabled: i === 0, onclick: () => move(i, -1) }, '◀'),
             el('button', { class: 'btn btn-small', title: '뒤로', 'aria-label': '뒤로 이동', disabled: i === items.length - 1, onclick: () => move(i, 1) }, '▶'),
@@ -140,8 +170,50 @@ export function initSceneTab(root) {
     strip.replaceChildren(...cards);
   }
 
+  /** 소리 칸: 얹은 소리마다 시작 시각·크기·반복을 정한다 */
+  async function renderAudio() {
+    const tracks = state.audio.tracks;
+    const { total } = layout(state.shots);
+    if (!tracks.length) {
+      audioList.replaceChildren(el('p', { class: 'hint audio-empty' }, '아직 얹은 소리가 없어요. 「＋ 소리 얹기」로 가지고 있는 음악이나 목소리 파일(MP3·WAV 등)을 넣어 보세요.'));
+      return;
+    }
+    const rows = await Promise.all(tracks.map(async (t, i) => {
+      const asset = await getAsset(t.asset).catch(() => null);
+      const remove = el('button', { class: 'btn btn-small', title: '이 소리를 씬빌더에서 빼기 (갤러리에는 남습니다)', 'aria-label': '소리 빼기', dataset: { act: 'remove' }, onclick: () => { state.audio.tracks.splice(i, 1); touchAudio(); } }, '🗑');
+      if (!asset) return el('div', { class: 'audio-row audio-missing', dataset: { index: i } }, el('span', { class: 'audio-name' }, '갤러리에서 지워진 소리 파일'), el('span', { class: 'spacer' }), remove);
+      const m = asset.meta || {};
+      const start = el('input', {
+        type: 'number', min: 0, step: 0.1, value: round2(t.start), 'aria-label': `소리 ${i + 1} 시작 시각(초)`, dataset: { field: 'start' }, title: '영상의 몇 초부터 이 소리가 날지',
+        onchange: () => { t.start = Math.max(0, Number(start.value) || 0); touchAudio(); },
+      });
+      const volume = el('input', {
+        type: 'number', min: 0, max: 150, step: 5, value: Math.round(t.volume * 100), 'aria-label': `소리 ${i + 1} 크기(%)`, dataset: { field: 'volume' },
+        onchange: () => { t.volume = clamp((Number(volume.value) || 0) / 100, 0, 1.5); touchAudio(); },
+      });
+      const loop = el('input', { type: 'checkbox', checked: !!t.loop, dataset: { field: 'loop' }, onchange: () => { t.loop = loop.checked; touchAudio(); } });
+      const late = total > 0 && t.start >= total - 0.01;
+      return el(
+        'div',
+        { class: 'audio-row', dataset: { index: i, id: t.asset } },
+        el('span', { class: 'audio-name', title: m.name || '' }, `♪ ${m.name || '소리'} · ${fmtTime(m.duration || 0)}`),
+        el('label', { class: 'mini-field' }, el('span', {}, '시작(초)'), start),
+        el('label', { class: 'mini-field' }, el('span', {}, '크기(%)'), volume),
+        el('label', { class: 'check-field', title: '소리가 영상보다 짧으면 영상이 끝날 때까지 되풀이합니다' }, loop, el('span', {}, '반복')),
+        late ? el('span', { class: 'hint audio-late' }, '영상이 끝난 뒤라 들리지 않아요') : null,
+        el('span', { class: 'spacer' }),
+        remove
+      );
+    }));
+    audioList.replaceChildren(...rows);
+  }
+
   bus.on('shots:changed', render);
   bus.on('assets:changed', render);
+  bus.on('shots:changed', renderAudio);
+  bus.on('audio:changed', renderAudio);
+  bus.on('assets:changed', renderAudio);
+  renderAudio();
   bus.on('stage:time', ({ shotIndex }) => {
     if (stage.mode !== 'scene') return;
     for (const c of strip.querySelectorAll('.shot-card')) c.classList.toggle('current', Number(c.dataset.index) === shotIndex);

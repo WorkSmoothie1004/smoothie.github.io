@@ -1112,6 +1112,198 @@ await step('씬빌더: 영상 클립을 올려 넣고 자르고, 그림 샷과 �
   assert(after[2].kind === 'clip' && after[2].srcA === up.id, '고른 영상이 맨 뒤에 붙지 않음: ' + JSON.stringify(after));
 });
 
+// ── 소리
+// ffmpeg 로 만든 1초짜리 영상(초록 화면, 440Hz 음이 든 VP9+Opus WebM). 소리가 든 클립을 점검할 때 쓴다.
+const FIXTURE_TONE = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'clip-tone.webm');
+// 한 가지 높이의 음만 나는 WAV(16비트 모노). 내보낸 파일에서 그 높이의 음을 찾아 소리가 제자리에 들어갔는지 본다.
+const toneWav = (hz, seconds, amp = 0.5, rate = 48000) => {
+  const n = Math.round(seconds * rate);
+  const b = Buffer.alloc(44 + n * 2);
+  b.write('RIFF', 0); b.writeUInt32LE(36 + n * 2, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(Math.sin((2 * Math.PI * hz * i) / rate) * amp * 32767), 44 + i * 2);
+  return b;
+};
+// 소리 속에서 hz 높이의 음이 t0~t1초 사이에 얼마나 센지(진폭) 잰다. which: 'export'(갤러리의 가장 새 영상 파일) | 'mix'(지금 씬빌더를 섞은 결과)
+const tones = (which, windows) => page.evaluate(async ({ which, windows }) => {
+  const { state } = await import('./src/state.js');
+  let buf = null;
+  let meta = null;
+  if (which === 'mix') buf = await (await import('./src/video/audio.js')).renderMix(state.shots, state.audio.tracks);
+  else {
+    const a = (await (await import('./src/lib/assets.js')).listAssets()).find((x) => x.kind === 'video');
+    meta = a.meta;
+    try { buf = await new OfflineAudioContext(1, 1, 48000).decodeAudioData(await a.blob.arrayBuffer()); } catch { /* 소리 트랙 없음 */ }
+  }
+  if (!buf) return { meta, duration: 0, levels: null };
+  const d = buf.getChannelData(0);
+  const sr = buf.sampleRate;
+  const level = (hz, t0, t1) => {
+    const i0 = Math.floor(t0 * sr);
+    const n = Math.floor((t1 - t0) * sr);
+    const c = 2 * Math.cos((2 * Math.PI * hz) / sr);
+    let s1 = 0, s2 = 0;
+    for (let i = 0; i < n; i++) { const s0 = (d[i0 + i] || 0) + c * s1 - s2; s2 = s1; s1 = s0; }
+    return Math.round(((2 * Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - c * s1 * s2))) / n) * 1000) / 1000;
+  };
+  return { meta, duration: buf.duration, channels: buf.numberOfChannels, levels: windows.map(([hz, t0, t1]) => level(hz, t0, t1)) };
+}, { which, windows });
+const tracksNow = () => page.evaluate(() => window.__smoothie.state.audio.tracks.map((t) => ({ asset: t.asset, start: t.start, volume: t.volume, loop: t.loop })));
+const resetAudio = () => page.evaluate(async () => {
+  const { state, touchAudio } = await import('./src/state.js');
+  state.audio.tracks = [];
+  touchAudio();
+});
+
+await step('씬빌더: 영상 클립의 소리와 올린 소리를 섞어 미리 듣고, 한 파일로 내보낸다', async () => {
+  await resetShots();
+  await resetAudio();
+  // 소리가 든 영상(440Hz)과 소리 파일 둘(1320Hz 3초, 880Hz 0.4초)을 갤러리에 올린다
+  await page.click('.tabs button[data-tab=gallery]');
+  await page.setInputFiles('#gallery-file', [
+    { name: 'clip-tone.webm', mimeType: 'video/webm', buffer: fs.readFileSync(FIXTURE_TONE) },
+    { name: '배경 음악.wav', mimeType: 'audio/wav', buffer: toneWav(1320, 3) },
+    { name: 'short.wav', mimeType: 'audio/wav', buffer: toneWav(880, 0.4) },
+  ]);
+  await waitToast(/3개를 갤러리에 추가했습니다/);
+  const found = await page.evaluate(async () => {
+    const all = await (await import('./src/lib/assets.js')).listAssets();
+    const pick = (name) => { const a = all.find((x) => x.meta?.name === name); return a && { id: a.id, kind: a.kind, meta: a.meta, thumb: !!a.thumb }; };
+    return { clip: pick('clip-tone.webm'), music: pick('배경 음악.wav'), short: pick('short.wav'), count: document.querySelector('#tab-gallery .content-head .hint').textContent };
+  });
+  const { clip, music, short } = found;
+  assert(clip?.kind === 'video' && Math.abs(clip.meta.duration - 1) < 0.1, '소리가 든 영상이 갤러리에 없음: ' + JSON.stringify(clip));
+  assert(music?.kind === 'audio' && music.thumb && Math.abs(music.meta.duration - 3) < 0.02 && music.meta.ext === 'wav' && music.meta.source === 'upload', '올린 소리 정보가 예상과 다름: ' + JSON.stringify(music));
+  assert(short?.kind === 'audio' && Math.abs(short.meta.duration - 0.4) < 0.02, '짧은 소리 정보가 예상과 다름: ' + JSON.stringify(short));
+  assert(/소리 2/.test(found.count), '갤러리 개수에 소리가 빠짐: ' + found.count);
+  const musicCard = `#gallery-grid .card.card-audio[data-id="${music.id}"]`;
+  assert((await page.locator(musicCard).textContent()).includes('배경 음악.wav'), '소리 카드에 파일 이름이 없음');
+  // 읽을 수 없는 소리 파일은 까닭을 알리고 넣지 않는다
+  await page.setInputFiles('#gallery-file', [{ name: 'broken.mp3', mimeType: 'audio/mpeg', buffer: Buffer.from('this is not audio at all') }]);
+  await waitToast(/broken\.mp3: 이 브라우저가 읽지 못하는 소리 파일/);
+  // 영상은 씬빌더에 넣고, 소리는 얹는다
+  await page.click(`#gallery-grid .card[data-id="${clip.id}"] [data-act="to-scene"]`);
+  await waitToast(/씬빌더 맨 뒤에 넣었습니다/);
+  await page.click(`${musicCard} [data-act="to-scene"]`);
+  await waitToast(/씬빌더에 소리를 얹었습니다/);
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForSelector(`#audio-list .audio-row[data-id="${music.id}"]`);
+  assert((await page.locator('#audio-list .audio-row').textContent()).includes('배경 음악.wav'), '소리 칸에 파일 이름이 없음');
+  // 소리가 든 클립에는 소리 크기 칸이 보인다
+  await page.waitForFunction(() => document.querySelector('#shot-strip .shot-clip [data-role="clip-volume"]')?.hidden === false);
+  // 그림 샷을 뒤에 붙여 2초로 만들고, 음악은 0.5초부터 절반 크기로
+  await page.evaluate(async (img) => {
+    const { state, touchShots } = await import('./src/state.js');
+    const { newShot } = await import('./src/video/timeline.js');
+    state.shots.push(newShot({ srcA: img, cameras: ['dolly-in'], duration: 1, transition: 'cut' }));
+    touchShots();
+  }, imgA);
+  await page.waitForFunction(() => document.querySelectorAll('#shot-strip .shot-card').length === 2 && Math.abs(window.__smoothie.stage.total() - 2) < 0.05);
+  const row = '#audio-list .audio-row';
+  await setField(`${row} [data-field="start"]`, 0.5);
+  await setField(`${row} [data-field="volume"]`, 50);
+  const t1 = await tracksNow();
+  assert(t1.length === 1 && t1[0].asset === music.id && t1[0].start === 0.5 && t1[0].volume === 0.5 && t1[0].loop === false, '소리 칸에서 바꾼 값이 저장되지 않음: ' + JSON.stringify(t1));
+  // 미리 듣기: 재생하면 소리 두 조각(클립의 소리 + 음악)이 걸리고, 소리 시계가 화면을 이끈다. 멈추면 소리도 멈춘다
+  await page.evaluate(() => window.__smoothie.stage.seek(0));
+  await page.click('#scene-stage-host .transport button[aria-label="재생"]');
+  await page.waitForFunction(() => window.__smoothie.stage.audio.active === 2 && window.__smoothie.stage.audio.clock() != null, null, { timeout: 15000 });
+  await page.waitForFunction(() => window.__smoothie.stage.time > 0.3);
+  const live = await page.evaluate(() => { const st = window.__smoothie.stage; return { clock: st.audio.clock(), time: st.time, ctx: st.audio.ctx.state }; });
+  assert(live.ctx === 'running' && Math.abs(live.clock - live.time) < 0.2, '미리 듣기의 소리 시계와 화면이 어긋남: ' + JSON.stringify(live));
+  await page.click('#scene-stage-host .transport button[aria-label="재생"]');
+  await page.waitForFunction(() => window.__smoothie.stage.audio.active === 0 && !window.__smoothie.stage.playing);
+  // 한 편으로 내보낸다. 파일 속 소리가 제자리에 있어야 한다:
+  //   0~1초 클립의 440Hz, 0.5초부터 음악 1320Hz(절반 크기), 영상이 끝나며 음악이 서서히 줄어든다
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 180000 }), page.click('#scene-export')]);
+  await waitToast(/영상 완성!.*소리 포함/);
+  const file = path.join(TMP, 'sound-' + dl.suggestedFilename());
+  await dl.saveAs(file);
+  assert(magic(file) !== 'unknown', '내보낸 파일이 올바르지 않음');
+  try {
+    const streams = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'csv=p=0', file], { encoding: 'utf8' }).trim().split('\n');
+    assert(streams.some((l) => l.includes('audio')) && streams.some((l) => l.includes('video')), '내보낸 파일에 영상·소리 트랙이 함께 있지 않음: ' + streams.join(' / '));
+  } catch (e) { if (e.code !== 'ENOENT') throw e; } // ffprobe 가 없으면 건너뜀
+  const W = [[440, 0.1, 0.4], [1320, 0.1, 0.4], [440, 0.6, 0.9], [1320, 0.6, 0.9], [440, 1.15, 1.45], [1320, 1.05, 1.25], [1320, 1.75, 1.95]];
+  const out = await tones('export', W);
+  assert(out.levels, '내보낸 파일에서 소리를 읽지 못함');
+  const [c0, m0, c1, m1, c2, m2, m3] = out.levels;
+  assert(out.meta.audio && Math.abs(out.duration - 2) < 0.1, '내보낸 영상의 소리 기록·길이가 예상과 다름: ' + JSON.stringify({ audio: out.meta.audio, duration: out.duration }));
+  assert(c0 > 0.08 && c0 < 0.17 && m0 < 0.01, `앞부분에는 클립의 소리만 나야 함: 440Hz ${c0}, 1320Hz ${m0}`);
+  assert(c1 > 0.08 && m1 > 0.2 && m1 < 0.3, `0.5초부터 음악이 절반 크기로 섞여야 함: 440Hz ${c1}, 1320Hz ${m1}`);
+  assert(c2 < 0.01 && m2 > 0.2, `클립이 끝난 뒤에는 음악만 나야 함: 440Hz ${c2}, 1320Hz ${m2}`);
+  assert(m3 > 0.01 && m3 < m2 * 0.6, `영상이 끝날 때 음악이 서서히 줄지 않음: 끝 ${m3}, 그 전 ${m2}`);
+  console.log(`    → 내보낸 파일(${out.meta.ext}, 소리 ${out.meta.audio}, ${out.channels}채널): 440Hz ${c0}→${c1}→${c2} · 1320Hz ${m0}→${m1}→${m2}→끝 ${m3}`);
+  // H.264를 못 쓰는 브라우저에서는 WebM으로 내보낸다. 그 길에서도 소리가 함께 들어간다
+  await page.evaluate(() => {
+    const orig = VideoEncoder.isConfigSupported;
+    window.__origVideoCheck = orig;
+    VideoEncoder.isConfigSupported = async (c) => (c.codec.startsWith('avc1') ? { supported: false, config: c } : orig.call(VideoEncoder, c));
+  });
+  try {
+    const [dl2] = await Promise.all([page.waitForEvent('download', { timeout: 180000 }), page.click('#scene-export')]);
+    await waitToast(/영상 완성!.*소리 포함/);
+    const file2 = path.join(TMP, 'sound-webm-' + dl2.suggestedFilename());
+    await dl2.saveAs(file2);
+    assert(magic(file2) === 'webm', 'H.264를 못 쓸 때 WebM으로 내보내지 않음: ' + magic(file2));
+    const web = await tones('export', [[440, 0.1, 0.4], [1320, 0.6, 0.9], [440, 1.15, 1.45]]);
+    assert(web.meta.ext === 'webm' && web.meta.audio === 'opus' && web.levels, 'WebM 파일에 소리가 없음: ' + JSON.stringify(web.meta));
+    assert(web.levels[0] > 0.08 && web.levels[1] > 0.2 && web.levels[2] < 0.01, 'WebM 파일의 소리가 제자리에 없음: ' + web.levels);
+    console.log(`    → WebM으로 내보낸 파일(소리 ${web.meta.audio}): 440Hz ${web.levels[0]} · 1320Hz ${web.levels[1]}`);
+  } finally {
+    await page.evaluate(() => { VideoEncoder.isConfigSupported = window.__origVideoCheck; delete window.__origVideoCheck; });
+  }
+  // 클립의 소리를 끄면 440Hz가 사라진다 (섞은 결과만 본다)
+  await setField('#shot-strip .shot-clip [data-field="volume"]', 0);
+  const muted = await tones('mix', [[440, 0.1, 0.4], [1320, 0.6, 0.9]]);
+  assert(muted.levels[0] < 0.005 && muted.levels[1] > 0.2, '클립 소리를 꺼도 소리가 남음: ' + muted.levels);
+  // 고르는 창으로 짧은 소리를 하나 더 얹고 반복을 켜면, 0.4초짜리가 영상 끝까지 되풀이된다
+  await page.click('#scene-add-audio');
+  await page.waitForSelector(`.picker .picker-tile[data-id="${short.id}"]`);
+  const kinds = await page.evaluate(async () => {
+    const all = await (await import('./src/lib/assets.js')).listAssets();
+    return [...document.querySelectorAll('.picker .picker-tile[data-id]')].map((t) => all.find((a) => a.id === t.dataset.id)?.kind);
+  });
+  assert(kinds.length === 2 && kinds.every((k) => k === 'audio'), '소리 고르는 창에 소리가 아닌 것이 섞임: ' + kinds.join(','));
+  await page.click(`.picker .picker-tile[data-id="${short.id}"]`);
+  const shortRow = `#audio-list .audio-row[data-id="${short.id}"]`;
+  await page.waitForSelector(shortRow);
+  // (영상이 끝나며 잘리는 소리는 마지막 1초 동안 서서히 줄어들므로, 줄기 전인 0.5~0.9초와 줄어드는 1.6~1.9초를 본다)
+  const LOOP_W = [[880, 0.05, 0.35], [880, 0.5, 0.9], [880, 1.6, 1.9]];
+  const once = await tones('mix', LOOP_W);
+  assert(once.levels[0] > 0.3 && once.levels[1] < 0.005 && once.levels[2] < 0.005, '반복을 켜지 않았는데 짧은 소리가 끝난 뒤에도 남: ' + once.levels);
+  await page.check(`${shortRow} [data-field="loop"]`);
+  const looped = await tones('mix', LOOP_W);
+  assert(looped.levels[0] > 0.3 && looped.levels[1] > 0.3 && looped.levels[2] > 0.02 && looped.levels[2] < looped.levels[1] * 0.6, '반복을 켰는데 영상 끝까지 되풀이되지 않음: ' + looped.levels);
+  // 영상보다 늦게 시작하는 소리는 들리지 않는다고 알려 준다
+  await setField(`${shortRow} [data-field="start"]`, 5);
+  await page.waitForFunction((sel) => /들리지 않아요/.test(document.querySelector(sel)?.textContent || ''), shortRow);
+  // 새로 고쳐도 얹은 소리가 남아 있다
+  await page.waitForTimeout(400);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.state);
+  await mockTranslator();
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForFunction(() => document.querySelectorAll('#audio-list .audio-row').length === 2);
+  const kept = await tracksNow();
+  assert(kept.length === 2 && kept[0].asset === music.id && kept[0].start === 0.5 && kept[1].asset === short.id && kept[1].loop === true && kept[1].start === 5, '새로 고친 뒤 소리가 예상과 다름: ' + JSON.stringify(kept));
+  assert((await shotsNow()).length === 2 && (await page.evaluate(() => window.__smoothie.state.shots[0].volume)) === 0, '새로 고친 뒤 클립 소리 크기가 남아 있지 않음');
+  // 소리 칸에서 빼면 갤러리에는 남는다. 갤러리에서 지우면 씬빌더에서도 빠진다(묻고 나서)
+  await page.click(`${shortRow} [data-act="remove"]`);
+  await page.waitForFunction(() => document.querySelectorAll('#audio-list .audio-row').length === 1);
+  await page.click('.tabs button[data-tab=gallery]');
+  await page.waitForSelector(`#gallery-grid .card[data-id="${short.id}"]`);
+  let asked = '';
+  page.once('dialog', (d) => { asked = d.message(); d.accept(); });
+  await page.click(`${musicCard} button[aria-label="삭제"]`);
+  await page.waitForFunction(() => window.__smoothie.state.audio.tracks.length === 0);
+  assert(/씬빌더에 얹혀 있습니다/.test(asked), '씬빌더에 얹힌 소리를 지울 때 알리지 않음: ' + asked);
+  // 날 소리가 하나도 없으면 섞을 것이 없다 (소리 트랙 없는 영상으로 내보낸다)
+  const silent = await tones('mix', [[440, 0.1, 0.4]]);
+  assert(silent.levels === null, '소리가 없는데 섞은 결과가 생김');
+  await resetShots();
+});
+
 // 그리는 횟수 칸은 접혀 있는 「고급 설정」 안에 있어서, 펼치지 않고 값만 넣는다
 const setSteps = (n) => page.evaluate((n) => { document.querySelector('#ai-steps').value = n; }, n);
 const aiReady = async () => {

@@ -36,7 +36,7 @@ function tx(store, mode, fn) {
   );
 }
 
-/** asset: { id, kind: 'image'|'video', blob, thumb, meta, created } */
+/** asset: { id, kind: 'image'|'video'|'audio', blob, thumb, meta, created } */
 export const putAsset = (asset) => tx('assets', 'readwrite', (s) => s.put(asset));
 export const getAsset = (id) => tx('assets', 'readonly', (s) => s.get(id));
 export const deleteAsset = (id) =>

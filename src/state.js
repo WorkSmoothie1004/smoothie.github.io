@@ -1,6 +1,6 @@
 // 앱 전역 상태 + 로컬 저장
 import { bus, even } from './lib/util.js';
-import { newShot } from './video/timeline.js';
+import { newShot, newTrack } from './video/timeline.js';
 
 const KEY = 'smoothie:project:v1';
 
@@ -19,6 +19,7 @@ export const state = {
   draft: newShot(),
   editingId: null, // 씬빌더의 샷을 편집 중이면 그 id
   shots: [],
+  audio: { tracks: [] }, // 씬빌더에 얹은 소리(음악·목소리). 한 줄: newTrack()
   engine: 'cloud',
   translate: true, // 한국어 프롬프트를 영어로 자동 번역
 };
@@ -30,6 +31,7 @@ export function loadState() {
     if (saved.output) Object.assign(state.output, saved.output);
     if (saved.draft) state.draft = { ...newShot(), ...saved.draft };
     if (Array.isArray(saved.shots)) state.shots = saved.shots.map((s) => ({ ...newShot(), ...s }));
+    if (Array.isArray(saved.audio?.tracks)) state.audio.tracks = saved.audio.tracks.filter((t) => t?.asset).map((t) => ({ ...newTrack(t.asset), ...t }));
     if (saved.engine) state.engine = saved.engine;
     if (typeof saved.translate === 'boolean') state.translate = saved.translate;
   } catch (e) {
@@ -42,7 +44,7 @@ export function saveState() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     try {
-      localStorage.setItem(KEY, JSON.stringify({ output: state.output, draft: state.draft, shots: state.shots, engine: state.engine, translate: state.translate }));
+      localStorage.setItem(KEY, JSON.stringify({ output: state.output, draft: state.draft, shots: state.shots, audio: state.audio, engine: state.engine, translate: state.translate }));
     } catch {
       /* 저장 공간 부족 등은 무시 */
     }
@@ -69,6 +71,10 @@ export function touchDraft() {
 }
 export function touchShots() {
   bus.emit('shots:changed');
+  saveState();
+}
+export function touchAudio() {
+  bus.emit('audio:changed');
   saveState();
 }
 export function touchOutput() {

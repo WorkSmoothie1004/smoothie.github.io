@@ -10,7 +10,7 @@ import { initCharacterTab } from './ui/character-tab.js';
 import { initSceneTab } from './ui/scene-tab.js';
 import { initGalleryTab } from './ui/gallery-tab.js';
 
-export const VERSION = '0.6.0';
+export const VERSION = '0.7.0';
 const TABS = ['image', 'character', 'video', 'ai', 'scene', 'gallery'];
 
 loadState();

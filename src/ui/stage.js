@@ -3,6 +3,7 @@ import { Renderer } from '../video/renderer.js';
 import { SourceManager } from '../video/sources.js';
 import { frameAt, layout, assetIdsOf } from '../video/timeline.js';
 import { exportVideo } from '../video/exporter.js';
+import { AudioPreview, renderMix } from '../video/audio.js';
 import { FX_DEFAULTS } from '../video/fx.js';
 import { state, outputDims } from '../state.js';
 import { bus, el, fmtTime, fmtBytes, toast, downloadBlob, makeThumb } from '../lib/util.js';
@@ -57,6 +58,17 @@ class Stage {
     bus.on('draft:changed', () => this.mode === 'draft' && this.refresh());
     bus.on('shots:changed', () => this.mode === 'scene' && this.refresh());
     bus.on('output:changed', () => this.refresh());
+    // 미리 듣기: 씬빌더에서 재생하는 동안 샷이나 소리가 바뀌면 바뀐 대로 다시 건다
+    this.audio = new AudioPreview();
+    bus.on('shots:changed', () => this._playAudio());
+    bus.on('audio:changed', () => this._playAudio());
+  }
+
+  /** 지금 시각부터 소리를 (다시) 건다. 씬빌더에서 재생 중일 때만. */
+  _playAudio() {
+    if (!this.playing || this.mode !== 'scene') return;
+    this.audio.start(state.shots, state.audio.tracks, () => this.time, () => this.playing && this.mode === 'scene')
+      .catch((e) => console.warn('[audio] 미리 듣기 실패:', e.message));
   }
 
   shots() {
@@ -129,12 +141,17 @@ class Stage {
     this.playBtn.textContent = '⏸';
     this._last = performance.now();
     if (this.time >= this.total() - 0.02) this.time = 0;
+    this._playAudio();
     const tick = (now) => {
       if (!this.playing) return;
-      this.time += Math.min(0.1, (now - this._last) / 1000);
+      // 소리가 나는 동안에는 소리 시계를 따른다(화면이 버벅여도 소리와 그림이 어긋나지 않게)
+      this.time = this.audio.clock() ?? this.time + Math.min(0.1, (now - this._last) / 1000);
       this._last = now;
       const total = this.total();
-      if (this.time >= total) this.time = total > 0 ? this.time % total : 0;
+      if (this.time >= total) {
+        this.time = total > 0 ? this.time % total : 0;
+        this._playAudio(); // 처음으로 돌아갔으니 소리도 처음부터
+      }
       this.draw();
       requestAnimationFrame(tick);
     };
@@ -144,12 +161,14 @@ class Stage {
     this.playing = false;
     this.playBtn.textContent = '▶';
     this.sources?.pauseVideos();
+    this.audio.stop();
   }
   toggle() {
     this.playing ? this.pause() : this.play();
   }
   seek(t) {
     this.time = Math.max(0, Math.min(t, this.total()));
+    this._playAudio();
     this.draw();
   }
 
@@ -184,6 +203,18 @@ class Stage {
         label.textContent = 'AI 깊이 계산을 기다리는 중…';
         await this.sources.settle(ids);
       }
+      // 씬빌더: 영상 클립의 소리와 얹은 소리를 먼저 한 덩어리로 섞어 둔다
+      let mix = null;
+      let mixFailed = false;
+      if (this.mode === 'scene') {
+        label.textContent = '소리를 섞는 중…';
+        try {
+          mix = await renderMix(shots, state.audio.tracks);
+        } catch (e) {
+          console.warn('[audio] 소리 섞기 실패:', e);
+          mixFailed = true;
+        }
+      }
       this.exporting = true;
       this.renderer.showDepth = false;
       this.depthBtn.classList.remove('btn-accent');
@@ -201,6 +232,7 @@ class Stage {
         },
         duration,
         fps: state.output.fps,
+        audio: mix,
         signal: ctrl.signal,
         onProgress: (r) => {
           label.textContent = `영상 만드는 중… ${Math.round(r * 100)}%`;
@@ -214,9 +246,12 @@ class Stage {
       await addVideoAsset(result.blob, thumb, {
         width: full.width, height: full.height, fps: state.output.fps, duration, ext: result.ext, codec: result.codec,
         shots: shots.length, clips: shots.filter((x) => x.kind === 'clip').length || undefined,
+        audio: result.audioCodec || undefined,
       });
       downloadBlob(result.blob, `smoothie-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${result.ext}`);
-      toast(`영상 완성! ${result.ext.toUpperCase()} · ${full.width}×${full.height} · ${fmtBytes(result.blob.size)} — 갤러리에도 저장했어요`, 'ok', 6000);
+      toast(`영상 완성! ${result.ext.toUpperCase()} · ${full.width}×${full.height}${result.audioCodec ? ' · 소리 포함' : ''} · ${fmtBytes(result.blob.size)} — 갤러리에도 저장했어요`, 'ok', 6000);
+      if (result.audioDropped) toast('이 브라우저는 소리를 영상 파일에 함께 넣지 못해 영상만 내보냈습니다. 최신 Chrome·Edge에서 다시 내보내 보세요.', 'warn', 9000);
+      else if (mixFailed) toast('소리를 섞지 못해 영상만 내보냈습니다. 소리 파일이 너무 길거나 메모리가 모자랄 수 있어요.', 'warn', 9000);
       return result;
     } catch (e) {
       if (e.name === 'AbortError') toast('내보내기를 취소했습니다', 'warn');

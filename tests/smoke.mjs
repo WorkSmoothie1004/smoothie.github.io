@@ -867,7 +867,7 @@ await step('캐릭터: 내 PC의 FLUX.2 klein 은 기준 그림을 함께 보내
   const neg = chain(guider.negative);
   assert(pos.seen.join() === loads.join() && neg.seen.join() === loads.join(), '참고 그림 연결이 예상과 다름: ' + pos.seen.join() + ' / ' + neg.seen.join());
   assert(pos.end.class_type === 'CLIPTextEncode' && neg.end.class_type === 'ConditioningZeroOut' && guider.cfg === 1, '조건 연결이 예상과 다름');
-  const wantRef = `Mongi hugs Dali on the sofa. Mongi is the character in image 1 (${MONGI_EN}). Dali is the character in image 2 (${DALI_EN}). Keep every character exactly as in the reference image: same face, colors, fur or hair, outfit details and body proportions.`;
+  const wantRef = `Mongi hugs Dali on the sofa. Mongi is the character in image 1 (${MONGI_EN}). Dali is the character in image 2 (${DALI_EN}). Keep every character exactly as in the reference image: same face, colors, fur or hair, outfit details and body proportions. Each character appears only once in the picture.`;
   assert(pos.end.inputs.text === wantRef, '보낸 프롬프트가 예상과 다름: ' + pos.end.inputs.text);
   const scales = Object.values(wf).filter((x) => x.class_type === 'ImageScaleToTotalPixels').map((x) => x.inputs.megapixels);
   assert(scales.join() === '0.5,0.5', '기준 그림 읽는 크기가 고른 값과 다름: ' + scales.join());
@@ -938,6 +938,7 @@ await step('AI 영상: @캐릭터를 쓰면 기준 그림으로 첫 장면을 �
   assert(nodeOf(first, 'ReferenceLatent') && sched.width === vsize.width && sched.height === vsize.height, `첫 장면 크기가 영상과 다름: ${sched.width}×${sched.height} vs ${vsize.width}×${vsize.height}`);
   const firstText = Object.values(first).find((x) => x.class_type === 'CLIPTextEncode').inputs.text;
   assert(firstText.startsWith('Dali waves a hand. Dali is the character in image 1'), '첫 장면 프롬프트가 예상과 다름: ' + firstText);
+  assert(!firstText.includes('appears only once'), '혼자 나오는 장면에는 "한 번씩만" 문장을 붙이지 않는다: ' + firstText);
   // ② 그 그림을 시작 이미지로 영상을 만든다. 영상 프롬프트에는 생김새 설명을 붙인다
   assert(!(await page.locator('#ai-start img').evaluate((i) => i.hidden)), '그린 첫 장면을 시작 이미지 칸에 넣지 않음');
   const frame = await newestAsset('image');
@@ -1288,6 +1289,13 @@ if (REAL_COMFY) {
 
 if (ONLINE) {
   await step('[온라인] AI 깊이 모델이 실제로 동작한다', async () => {
+    // 깊이는 그림 샷에만 쓴다(영상 클립은 쓰지 않는다). 앞 단계가 클립만 남겨 두었으므로 그림 샷을 하나 넣고 본다.
+    await page.evaluate(async (img) => {
+      const { state, touchShots } = await import('./src/state.js');
+      const { newShot } = await import('./src/video/timeline.js');
+      state.shots = [newShot({ srcA: img, cameras: ['dolly-in'], duration: 2 })];
+      touchShots();
+    }, imgA);
     await page.click('.tabs button[data-tab=scene]');
     await page.waitForFunction(() => /AI 깊이 적용됨/.test(document.querySelector('.stage .chip')?.textContent || ''), null, { timeout: 180000 });
   });

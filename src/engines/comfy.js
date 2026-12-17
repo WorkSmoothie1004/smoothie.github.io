@@ -342,6 +342,15 @@ export async function runWorkflow(base, workflow, { signal, onStatus, lostCheckE
   };
   try {
     onStatus?.('내 PC에 작업을 보내는 중…', null);
+    // 진행 소식의 앞부분을 놓치지 않게, 웹소켓이 열릴 때까지 잠깐만 기다렸다가 보낸다. 안 열려도 그대로 보낸다(물어보기만으로 끝까지 간다).
+    if (ws && ws.readyState === WebSocket.CONNECTING) {
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(t); resolve(); };
+        const t = setTimeout(done, 1500);
+        for (const ev of ['open', 'error', 'close']) ws.addEventListener(ev, done, { once: true });
+      });
+    }
+    if (signal?.aborted) throw new DOMException('취소했습니다', 'AbortError');
     let res;
     try {
       res = await request(base, '/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: workflow, client_id: clientId }), signal }, 30000);

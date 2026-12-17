@@ -46,6 +46,7 @@ npm start            # http://127.0.0.1:8080
 - 내 PC 연결(ComfyUI)은 모의 서버 `tests/mock-comfy.mjs`로 점검한다. `state.cors`(null이면 진짜 기본값처럼 403), `state.models`, `state.failWith`, `state.pollsBeforeDone`으로 상황을 바꾸고, 단계가 끝나면 원래 값으로 돌려놓는다(다음 단계가 물려받는다).
 - 모의 ComfyUI의 `state.klein`(FLUX.2 klein 파일 유무), `state.oldComfy`(FLUX.2 노드가 없는 옛 ComfyUI)로 캐릭터 기능의 상황을 바꾼다. 모의 서버도 진짜처럼 올리지 않은 그림을 `LoadImage`로 부르면 400을 준다(`example.png`만 처음부터 있다).
 - 모의 번역기는 `mockTranslator()`로 넣고, 답은 `setTranslations({원문: 영어})`로 정한다. 캐릭터 프롬프트는 번역하는 동안 `@이름`이 `X`·`Y`로 바뀌어 나가므로 원문도 그 모양으로 적는다. 페이지를 새로 고치면 모의 번역기가 사라지니 다시 넣는다.
+- 깊이(AI·간이)는 그림 샷에만 쓴다. 씬빌더에 영상 클립만 있으면 깊이 칩이 비어 있으므로, 깊이를 보는 점검은 그림 샷을 먼저 넣는다.
 - 영상 클립 점검은 `tests/fixtures/`의 1초짜리 영상을 갤러리에 올려서 한다(`#gallery-file`에 `setInputFiles`). 앞 절반은 파랑, 뒤 절반은 주황이라 `clipFrame(t)`로 미리보기 색을 읽어 자르기·순서가 맞는지 본다. 내보낸 파일의 색도 같은 식으로 확인한다.
 - AI 영상 탭의 그리는 횟수(`#ai-steps`)는 접힌 「고급 설정」 안에 있어 `page.fill`이 기다리다 멈춘다. `setSteps(n)`으로 넣는다.
 - 무료 이미지 서버 모의 응답(`cloudRoute`)은 필요한 단계에서만 `page.route(CLOUD_URL, cloudRoute)`로 켜고 끝나면 끈다.

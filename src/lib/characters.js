@@ -177,6 +177,10 @@ export async function castPrompt(text, { reference = false, translate = true, st
     }
   }
   let prompt = `${style ? `${body}, ${style}` : body}. ${who.join('. ')}.`;
-  if (refs.length) prompt += ` Keep ${refs.length > 1 ? 'every character' : 'the character'} exactly as in the reference image: same face, colors, fur or hair, outfit details and body proportions.`;
+  if (refs.length) {
+    prompt += ` Keep ${refs.length > 1 ? 'every character' : 'the character'} exactly as in the reference image: same face, colors, fur or hair, outfit details and body proportions.`;
+    // 둘 이상이 나오는 장면에서 한 캐릭터가 두 번 그려지는 일이 있었다(실제 모델로 4장 중 2장). 이 문장을 더하니 같은 시드에서 사라졌다.
+    if (cast.length > 1) prompt += ' Each character appears only once in the picture.';
+  }
   return { prompt, cast, refs, reference: refs.length > 0, dropped, translation };
 }

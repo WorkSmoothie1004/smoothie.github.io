@@ -30,8 +30,8 @@ export async function addClipToScene(asset, { clipStart = 0, quiet = false } = {
 }
 
 /** 소리 파일을 씬빌더에 얹는다 (처음부터 나게. 시작 시각·크기·반복은 씬빌더의 소리 칸에서 바꾼다) */
-export function addTrackToScene(asset, { quiet = false } = {}) {
-  const track = newTrack(asset.id);
+export function addTrackToScene(asset, { quiet = false, ...partial } = {}) {
+  const track = newTrack(asset.id, partial);
   state.audio.tracks.push(track);
   touchAudio();
   if (!quiet) toast('씬빌더에 소리를 얹었습니다. 씬빌더 탭의 「소리」 칸에서 시작 시각과 크기를 바꿀 수 있어요.', 'ok', 5000);
@@ -208,6 +208,19 @@ async function importAudio(file) {
   if (buffer.duration > AUDIO_MAX_SECONDS) throw new Error(`${Math.round(AUDIO_MAX_SECONDS / 60)}분보다 긴 소리 파일은 아직 다루지 못합니다 (${fmtTime(buffer.duration)})`);
   const ext = (file.name.match(/\.(\w+)$/)?.[1] || file.type.split('/')[1] || 'wav').toLowerCase();
   const asset = await addAudioAsset(file, await makeThumb(waveformCanvas(buffer)), { duration: buffer.duration, channels: buffer.numberOfChannels, ext, source: 'upload', name: file.name });
+  rememberAudio(asset.id, buffer);
+  return asset;
+}
+
+/** 만든 내레이션(narrate()의 결과)을 소리 에셋으로 갤러리에 넣는다. 글·목소리·씨앗 값도 함께 적어 둔다(같은 값이면 같은 소리가 다시 나온다). */
+export async function addNarrationAsset(result, text) {
+  const buffer = await decodeAudio(result.blob);
+  if (!buffer || !(buffer.duration > 0)) throw new Error('만든 목소리를 읽지 못했습니다');
+  const line = String(text).replace(/\s+/g, ' ').trim();
+  const name = `내레이션 - ${line.length > 18 ? `${line.slice(0, 18)}…` : line}.wav`;
+  const asset = await addAudioAsset(result.blob, await makeThumb(waveformCanvas(buffer)), {
+    duration: buffer.duration, channels: buffer.numberOfChannels, ext: 'wav', source: 'tts', name, text: line, voice: result.voice, lang: result.lang, seed: result.seed,
+  });
   rememberAudio(asset.id, buffer);
   return asset;
 }

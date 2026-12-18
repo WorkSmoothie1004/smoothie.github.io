@@ -7,7 +7,11 @@ import { thumbUrlById, getAsset } from '../lib/assets.js';
 import { audioOf } from '../video/audio.js';
 import { stage } from './stage.js';
 import { outputControls } from './video-tab.js';
-import { pickVideo, pickAudio, addClipToScene, addTrackToScene } from './cards.js';
+import { pickVideo, pickAudio, addClipToScene, addTrackToScene, addNarrationAsset } from './cards.js';
+import { narrate, narrationProblem, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_LANGS, TTS_MAX_CHARS, TTS_MODEL_MB, TTS_LICENSE_URL } from '../engines/tts.js';
+
+const TTS_KEY = 'smoothie:tts:v1'; // 마지막에 고른 목소리·빠르기·말
+const loadTtsPrefs = () => { try { return JSON.parse(localStorage.getItem(TTS_KEY)) || {}; } catch { return {}; } };
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
@@ -44,12 +48,80 @@ export function initSceneTab(root) {
       if (asset) addTrackToScene(asset, { quiet: true });
     },
   }, '＋ 소리 얹기');
+  // 내레이션: 글을 적으면 브라우저 안에서 목소리로 바꿔 소리 칸에 얹는다
+  const prefs = loadTtsPrefs();
+  const options = (list, picked) => list.map((o) => el('option', { value: o.id, selected: String(o.id) === String(picked) }, o.label));
+  const ttsText = el('textarea', { id: 'tts-text', rows: 3, maxlength: TTS_MAX_CHARS, placeholder: '읽어 줄 글을 적으세요. 예: 어느 날, 몽이와 달이는 마트에 갔어요.', 'aria-label': '내레이션으로 읽을 글' });
+  const ttsVoice = el('select', { id: 'tts-voice', 'aria-label': '목소리' }, ...options(TTS_VOICES, prefs.voice || 'F1'));
+  const ttsSpeed = el('select', { id: 'tts-speed', 'aria-label': '빠르기' }, ...options(TTS_SPEEDS, prefs.speed || 1.05));
+  const ttsLang = el('select', { id: 'tts-lang', 'aria-label': '말(언어)', title: '자동이면 글에 쓰인 글자를 보고 고릅니다' }, ...options(TTS_LANGS, prefs.lang || 'auto'));
+  const ttsStatus = el('p', { class: 'hint tts-status', id: 'tts-status', role: 'status' });
+  let ttsAbort = null;
+  const ttsCancel = el('button', { class: 'btn', id: 'tts-cancel', type: 'button', hidden: true, onclick: () => ttsAbort?.abort() }, '취소');
+  const ttsMake = el('button', { class: 'btn btn-accent', id: 'tts-make', type: 'button', onclick: makeNarration }, '🗣 목소리 만들기');
+  const ttsForm = el(
+    'div',
+    { class: 'tts-form', id: 'tts-form', hidden: true },
+    ttsText,
+    el('div', { class: 'tts-row' },
+      el('label', { class: 'mini-field' }, el('span', {}, '목소리'), ttsVoice),
+      el('label', { class: 'mini-field' }, el('span', {}, '빠르기'), ttsSpeed),
+      el('label', { class: 'mini-field' }, el('span', {}, '말'), ttsLang),
+      el('span', { class: 'spacer' }), ttsCancel, ttsMake),
+    ttsStatus,
+    el('p', { class: 'hint tts-note' },
+      `처음 한 번 목소리 모델(약 ${TTS_MODEL_MB}MB)을 내려받습니다. 글은 어디로도 보내지 않고 이 브라우저 안에서 목소리로 바꿉니다(CPU로 계산해서 말소리 길이만큼, 또는 그보다 조금 더 걸려요). 만든 목소리는 지금 미리보기가 멈춰 있는 자리에 얹히고 갤러리에도 들어갑니다. `,
+      '목소리 모델 Supertonic 3은 쓰임에 조건이 있습니다(OpenRAIL-M): 다른 사람을 흉내 내거나 속이는 데 쓰면 안 되고, 기계가 만든 목소리라는 것을 숨기면 안 됩니다. ',
+      el('a', { href: TTS_LICENSE_URL, target: '_blank', rel: 'noopener' }, '조건 전문 보기'))
+  );
+  const ttsBtn = el('button', {
+    class: 'btn', id: 'scene-tts-open', 'aria-expanded': 'false', title: '글을 적으면 목소리로 읽어 소리 파일로 만듭니다 (한국어·영어·일본어)',
+    onclick: () => {
+      ttsForm.hidden = !ttsForm.hidden;
+      ttsBtn.setAttribute('aria-expanded', String(!ttsForm.hidden));
+      if (!ttsForm.hidden) ttsText.focus();
+    },
+  }, '🗣 내레이션 만들기');
+
+  async function makeNarration() {
+    if (ttsAbort) return;
+    const text = ttsText.value;
+    const opts = { voice: ttsVoice.value, speed: Number(ttsSpeed.value), lang: ttsLang.value };
+    try { localStorage.setItem(TTS_KEY, JSON.stringify(opts)); } catch { /* 저장을 못 해도 만드는 데는 지장 없다 */ }
+    ttsAbort = new AbortController();
+    ttsMake.disabled = true;
+    try {
+      const problem = narrationProblem(text);
+      if (problem) throw new Error(problem);
+      if (!(await ttsModelCached()) && !confirm(`목소리 모델(약 ${TTS_MODEL_MB}MB)을 처음 한 번 내려받습니다. 계속할까요?`)) return;
+      ttsCancel.hidden = false;
+      ttsStatus.textContent = '준비하는 중…';
+      const res = await narrate({ text, ...opts, signal: ttsAbort.signal, onStatus: (msg) => { ttsStatus.textContent = msg; } });
+      const asset = await addNarrationAsset(res, text);
+      // 지금 미리보기가 멈춰 있는 자리에 얹는다 (영상 끝이거나 씬빌더 화면이 아니면 맨 앞)
+      const { total } = layout(state.shots);
+      const now = stage.mode === 'scene' ? stage.time : 0;
+      const at = now > 0 && now < total - 0.05 ? Math.round(now * 10) / 10 : 0;
+      addTrackToScene(asset, { quiet: true, start: at, volume: 1 });
+      ttsStatus.textContent = '';
+      toast(`내레이션(${fmtTime(res.seconds)})을 만들어 ${fmtTime(at)} 자리에 얹었습니다. 갤러리에도 넣어 두었어요.`, 'ok', 6000);
+    } catch (e) {
+      ttsStatus.textContent = e.name === 'AbortError' ? '' : e.message;
+      toast(e.message, e.name === 'AbortError' ? 'info' : 'error', 7000);
+    } finally {
+      ttsAbort = null;
+      ttsMake.disabled = false;
+      ttsCancel.hidden = true;
+    }
+  }
+
   const audioPanel = el(
     'section',
     { class: 'audio-panel', id: 'scene-audio', 'aria-label': '소리' },
     el('div', { class: 'audio-head' }, el('h3', {}, '🎵 소리'),
       el('span', { class: 'hint' }, '음악·목소리 파일을 영상 위에 얹습니다. 영상 클립에 든 소리와 함께 섞여 내보내지고, 영상이 끝나면 소리도 함께 끝납니다.'),
-      el('span', { class: 'spacer' }), audioBtn),
+      el('span', { class: 'spacer' }), ttsBtn, audioBtn),
+    ttsForm,
     audioList
   );
 
@@ -175,7 +247,7 @@ export function initSceneTab(root) {
     const tracks = state.audio.tracks;
     const { total } = layout(state.shots);
     if (!tracks.length) {
-      audioList.replaceChildren(el('p', { class: 'hint audio-empty' }, '아직 얹은 소리가 없어요. 「＋ 소리 얹기」로 가지고 있는 음악이나 목소리 파일(MP3·WAV 등)을 넣어 보세요.'));
+      audioList.replaceChildren(el('p', { class: 'hint audio-empty' }, '아직 얹은 소리가 없어요. 「＋ 소리 얹기」로 가지고 있는 음악이나 목소리 파일(MP3·WAV 등)을 넣거나, 「🗣 내레이션 만들기」로 글을 목소리로 바꿔 보세요.'));
       return;
     }
     const rows = await Promise.all(tracks.map(async (t, i) => {

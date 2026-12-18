@@ -1304,6 +1304,197 @@ await step('씬빌더: 영상 클립의 소리와 올린 소리를 섞어 미리
   await resetShots();
 });
 
+// ── 내레이션 (글 → 목소리)
+// 목소리 모델(약 400MB)은 오프라인 점검에서 받을 수 없다. 워커 자리에 660Hz 음을 돌려주는 가짜를 끼워 화면·갤러리·타임라인 흐름을 보고,
+// 진짜 모델은 아래 [온라인] 단계에서 본다. 가짜 워커는 받은 일을 BroadcastChannel('tts-mock')로 알려 준다.
+const TTS_WORKER = '**/src/engines/tts.worker.js';
+const MOCK_TTS_WORKER = `
+const bc = new BroadcastChannel('tts-mock');
+let pending = null;
+self.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === 'cached') return self.postMessage({ type: 'cached', id: m.id, cached: false });
+  if (m.type === 'cancel') {
+    if (pending && pending.id === m.id) { clearTimeout(pending.timer); pending = null; self.postMessage({ type: 'error', id: m.id, name: 'AbortError', message: '취소했습니다' }); }
+    return;
+  }
+  if (m.type !== 'synth') return;
+  bc.postMessage(m);
+  const sr = 44100;
+  const pcm = new Float32Array(Math.round(sr * 1.5));
+  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.sin((2 * Math.PI * 660 * i) / sr) * 0.5;
+  self.postMessage({ type: 'download', id: m.id, loaded: 199e6, total: 398e6 });
+  const slow = m.text.includes('천천히'); // 이 글은 내려받다가 멈춰 있는다(취소 점검용)
+  if (!slow) self.postMessage({ type: 'progress', id: m.id, done: 4, total: 8, chunk: 1, chunks: 1 });
+  pending = { id: m.id, timer: setTimeout(() => { pending = null; self.postMessage({ type: 'result', id: m.id, pcm, sampleRate: sr, chunks: 1 }, [pcm.buffer]); }, slow ? 120000 : 300) };
+};`;
+
+await step('씬빌더: 글을 적으면 내레이션(목소리)을 만들어 멈춰 둔 자리에 얹는다', async () => {
+  // 글 다듬기·조각 나누기·WAV 만들기 (모델 없이 볼 수 있는 부분)
+  const pure = await page.evaluate(async () => {
+    const t = await import('./src/engines/tts-text.js');
+    const { narrationProblem } = await import('./src/engines/tts.js');
+    const long = `${'몽이는 아침에 일어나 창문을 열었어요. 달이는 아직 이불 속에서 자고 있었지요! '.repeat(6)}\n\n둘째 문단입니다. ${'가나다라 '.repeat(40)}`;
+    const squash = (s) => s.replace(/\s+/g, '');
+    const ko = t.chunkText(long, 'ko');
+    const prep = t.prepareText('@몽이가 웃었다 😀', 'ko');
+    const wav = t.pcmToWav(new Float32Array([0, 0.5, -1, 2]), 44100);
+    const v = new DataView(await wav.arrayBuffer());
+    return {
+      langs: [t.detectLang('안녕 hello'), t.detectLang('Hello there'), t.detectLang('こんにちは'), t.detectLang('123')],
+      prep: prep.normalize('NFC'),
+      jamo: prep !== prep.normalize('NFC'),
+      preps: [t.prepareText('😀 ♥', 'ko'), t.prepareText('Hello', 'en'), t.prepareText('정말?', 'ko').normalize('NFC')],
+      koMax: Math.max(...ko.map((c) => c.length)),
+      koCount: ko.length,
+      koSame: squash(ko.join('')) === squash(long),
+      enCount: t.chunkText(long, 'en').length,
+      blank: t.chunkText('😀 !!', 'ko').length,
+      wav: { size: wav.size, type: wav.type, rate: v.getUint32(24, true), samples: [0, 1, 2, 3].map((i) => v.getInt16(44 + i * 2, true)) },
+      problems: [narrationProblem(''), narrationProblem('😀'), narrationProblem('가'.repeat(1501)), narrationProblem('안녕')],
+    };
+  });
+  assert(pure.langs.join() === 'ko,en,ja,ko', '글자를 보고 말을 고르지 못함: ' + pure.langs);
+  assert(pure.prep === '<ko>몽이가 웃었다.</ko>' && pure.jamo, '글 다듬기가 예상과 다름(@·이모지 빼기, 마침표, 자모 풀기): ' + pure.prep);
+  assert(pure.preps[0] === '' && pure.preps[1] === '<en>Hello.</en>' && pure.preps[2] === '<ko>정말?</ko>', '글 다듬기가 예상과 다름: ' + JSON.stringify(pure.preps));
+  assert(pure.koMax <= 120 && pure.koCount >= 6 && pure.koSame && pure.enCount < pure.koCount && pure.blank === 0, '긴 글을 조각으로 나누는 방법이 예상과 다름: ' + JSON.stringify(pure));
+  assert(pure.wav.size === 52 && pure.wav.type === 'audio/wav' && pure.wav.rate === 44100 && pure.wav.samples.join() === '0,16384,-32767,32767', 'WAV 파일이 예상과 다름: ' + JSON.stringify(pure.wav));
+  assert(pure.problems[0] === '읽어 줄 글을 적어 주세요' && pure.problems[1] === pure.problems[0] && /1501자/.test(pure.problems[2]) && pure.problems[3] === '', '글 검사가 예상과 다름: ' + JSON.stringify(pure.problems));
+
+  // 가짜 워커를 끼우고 새로 연다 (워커는 한 번 만들면 계속 쓰기 때문)
+  await page.route(TTS_WORKER, (r) => r.fulfill({ contentType: 'text/javascript', body: MOCK_TTS_WORKER }));
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.state);
+  await mockTranslator();
+  await resetAudio();
+  // 2초짜리 그림 샷 둘(모두 4초)을 깔아 둔다
+  await page.evaluate(async (img) => {
+    const { state, touchShots } = await import('./src/state.js');
+    const { newShot } = await import('./src/video/timeline.js');
+    state.shots = [0, 1].map(() => newShot({ srcA: img, cameras: ['dolly-in'], duration: 2, transition: 'cut' }));
+    touchShots();
+  }, imgA);
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForFunction(() => Math.abs(window.__smoothie.stage.total() - 4) < 0.05);
+  // 처음에는 접혀 있고, 누르면 펼쳐진다
+  assert(await page.locator('#tts-form').isHidden(), '내레이션 칸이 처음부터 펼쳐져 있음');
+  await page.click('#scene-tts-open');
+  await page.waitForSelector('#tts-form:not([hidden])');
+  const form = await page.evaluate(() => ({
+    expanded: document.querySelector('#scene-tts-open').getAttribute('aria-expanded'),
+    voices: document.querySelectorAll('#tts-voice option').length,
+    speeds: document.querySelectorAll('#tts-speed option').length,
+    langs: [...document.querySelectorAll('#tts-lang option')].map((o) => o.value).join(),
+    focus: document.activeElement?.id,
+    note: document.querySelector('#tts-form .tts-note').textContent,
+  }));
+  assert(form.expanded === 'true' && form.voices === 10 && form.speeds === 3 && form.langs === 'auto,ko,en,ja' && form.focus === 'tts-text', '내레이션 칸의 구성이 예상과 다름: ' + JSON.stringify(form));
+  assert(/400MB/.test(form.note) && /OpenRAIL-M/.test(form.note) && /기계가 만든 목소리/.test(form.note), '내려받는 크기·쓰임 조건 안내가 없음: ' + form.note);
+  const dialogs = [];
+  const onDialog = (d) => { dialogs.push(d.message()); d.accept(); };
+  page.on('dialog', onDialog);
+  try {
+    // 글이 없으면 내려받을지 묻기 전에 알린다
+    await page.click('#tts-make');
+    await waitToast(/읽어 줄 글을 적어 주세요/);
+    assert(dialogs.length === 0 && (await page.textContent('#tts-status')) === '읽어 줄 글을 적어 주세요', '빈 글인데 안내가 없거나 내려받을지 먼저 물음: ' + dialogs);
+    // 워커가 받은 일과 화면에 지나간 진행 안내를 적어 둔다
+    await page.evaluate(() => {
+      window.__ttsJobs = [];
+      window.__ttsBc = new BroadcastChannel('tts-mock');
+      window.__ttsBc.onmessage = (e) => window.__ttsJobs.push(e.data);
+      window.__ttsSeen = [];
+      const status = document.querySelector('#tts-status');
+      new MutationObserver(() => { if (status.textContent && window.__ttsSeen.at(-1) !== status.textContent) window.__ttsSeen.push(status.textContent); }).observe(status, { childList: true, characterData: true, subtree: true });
+    });
+    // 미리보기를 1.5초에 멈춰 두고, 목소리·빠르기를 골라 만든다
+    await page.evaluate(() => window.__smoothie.stage.seek(1.5));
+    const TEXT = '@몽이가 소파에서 @달이를 꼭 안아 주었어요.';
+    await page.fill('#tts-text', TEXT);
+    await page.selectOption('#tts-voice', 'M5');
+    await page.selectOption('#tts-speed', '0.9');
+    await page.click('#tts-make');
+    await waitToast(/내레이션\(0:01\.5\)을 만들어 0:01\.5 자리에 얹었습니다/);
+    assert(dialogs.length === 1 && /약 400MB/.test(dialogs[0]), '처음 내려받기 전에 크기를 알리고 묻지 않음: ' + dialogs);
+    const made = await page.evaluate(async () => {
+      const a = (await (await import('./src/lib/assets.js')).listAssets()).find((x) => x.meta?.source === 'tts');
+      return {
+        asset: a && { id: a.id, kind: a.kind, meta: a.meta, thumb: !!a.thumb, type: a.blob.type, size: a.blob.size },
+        jobs: window.__ttsJobs,
+        seen: window.__ttsSeen,
+        saved: localStorage.getItem('smoothie:tts:v1'),
+        status: document.querySelector('#tts-status').textContent,
+        busy: document.querySelector('#tts-make').disabled,
+        cancel: !document.querySelector('#tts-cancel').hidden,
+      };
+    });
+    const a = made.asset;
+    assert(a?.kind === 'audio' && a.thumb && a.type === 'audio/wav' && a.size === 44 + 66150 * 2, '만든 목소리가 갤러리에 소리로 들어가지 않음: ' + JSON.stringify(a));
+    assert(a.meta.ext === 'wav' && Math.abs(a.meta.duration - 1.5) < 0.02 && a.meta.name.startsWith('내레이션 - @몽이가 소파에서') && a.meta.name.endsWith('….wav') && a.meta.text === TEXT && a.meta.voice === 'M5' && a.meta.lang === 'ko' && Number.isInteger(a.meta.seed), '목소리 기록(이름·글·목소리·말·시드)이 예상과 다름: ' + JSON.stringify(a.meta));
+    const job = made.jobs[0];
+    assert(made.jobs.length === 1 && job.text === TEXT && job.lang === 'ko' && job.voice === 'M5' && job.speed === 0.9 && job.steps === 8 && job.seed === a.meta.seed, '워커에 보낸 일이 화면에서 고른 것과 다름: ' + JSON.stringify(made.jobs));
+    assert(made.seen.some((s) => /내려받는 중… 199 \/ 398MB \(처음 한 번만\)/.test(s)) && made.seen.some((s) => /목소리를 만드는 중… 50%/.test(s)), '진행 안내가 보이지 않음: ' + made.seen.join(' | '));
+    assert(made.saved === JSON.stringify({ voice: 'M5', speed: 0.9, lang: 'auto' }), '고른 목소리·빠르기가 기억되지 않음: ' + made.saved);
+    assert(made.status === '' && !made.busy && !made.cancel, '끝난 뒤에도 만드는 중으로 보임: ' + JSON.stringify(made));
+    const t1 = await tracksNow();
+    assert(t1.length === 1 && t1[0].asset === a.id && t1[0].start === 1.5 && t1[0].volume === 1 && t1[0].loop === false, '멈춰 둔 자리(1.5초)에 얹히지 않음: ' + JSON.stringify(t1));
+    assert((await page.locator(`#audio-list .audio-row[data-id="${a.id}"]`).textContent()).includes('내레이션 - '), '소리 칸에 내레이션 이름이 없음');
+    // 섞은 결과: 1.5초 전에는 조용하고, 1.5~3초에 목소리(660Hz)가 있고, 그 뒤는 다시 조용하다
+    const mix = await tones('mix', [[660, 0.4, 1.3], [660, 1.7, 2.8], [660, 3.2, 3.9]]);
+    assert(mix.levels[0] < 0.005 && mix.levels[1] > 0.4 && mix.levels[1] < 0.6 && mix.levels[2] < 0.005, '내레이션이 제자리에 섞이지 않음: ' + mix.levels);
+    // 만드는 도중에 취소하면 아무것도 얹지 않는다
+    await page.fill('#tts-text', '천천히 읽어 주세요.');
+    await page.click('#tts-make');
+    await page.waitForFunction(() => /내려받는 중/.test(document.querySelector('#tts-status').textContent) && !document.querySelector('#tts-cancel').hidden && document.querySelector('#tts-make').disabled);
+    await page.click('#tts-cancel');
+    await waitToast(/취소했습니다/);
+    await page.waitForFunction(() => !document.querySelector('#tts-make').disabled && document.querySelector('#tts-cancel').hidden && document.querySelector('#tts-status').textContent === '');
+    assert((await tracksNow()).length === 1, '취소했는데 소리가 얹힘');
+    // 미리보기가 맨 앞이면 맨 앞에 얹는다. 말이 「자동」이면 글자를 보고 고른다
+    await page.evaluate(() => window.__smoothie.stage.seek(0));
+    await page.fill('#tts-text', 'Hello there');
+    await page.click('#tts-make');
+    await waitToast(/을 만들어 0:00\.0 자리에 얹었습니다/);
+    const t2 = await tracksNow();
+    const lastJob = await page.evaluate(() => window.__ttsJobs.at(-1));
+    assert(t2.length === 2 && t2[1].start === 0 && lastJob.lang === 'en' && lastJob.text === 'Hello there', '맨 앞에 얹히지 않거나 말을 잘못 고름: ' + JSON.stringify({ t2, lang: lastJob.lang }));
+    // 갤러리에도 소리로 들어가 있다
+    await page.click('.tabs button[data-tab=gallery]');
+    await page.waitForSelector(`#gallery-grid .card.card-audio[data-id="${a.id}"]`);
+    assert((await page.locator(`#gallery-grid .card.card-audio[data-id="${a.id}"]`).textContent()).includes('내레이션 - '), '갤러리의 소리 카드에 내레이션 이름이 없음');
+  } finally {
+    page.off('dialog', onDialog);
+    await page.unroute(TTS_WORKER);
+  }
+  // 진짜 워커로 돌아간다
+  await resetAudio();
+  await resetShots();
+  await page.waitForTimeout(400);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.state);
+  await mockTranslator();
+  // 새로 고치면 미리보기가 영상 탭 쪽(샷 하나)으로 돌아간다. 뒤 단계들이 씬빌더 쪽 길이를 읽으므로 씬빌더를 한 번 열어 둔다
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForFunction(() => window.__smoothie.stage.mode === 'scene');
+  if (ONLINE) return; // 진짜 모델은 아래 [온라인] 단계에서 본다
+  // 인터넷이 없으면(모델을 받을 수 없으면) 까닭을 알리고, 앱은 그대로 쓸 수 있다
+  await page.click('#scene-tts-open');
+  await page.fill('#tts-text', '안녕하세요.');
+  // 내려받지 않겠다고 하면 아무 일도 하지 않는다
+  let asked = page.waitForEvent('dialog');
+  await page.click('#tts-make');
+  await (await asked).dismiss();
+  await page.waitForFunction(() => !document.querySelector('#tts-make').disabled);
+  const quiet = await page.evaluate(() => ({ status: document.querySelector('#tts-status').textContent, toast: [...document.querySelectorAll('.toast')].some((t) => /목소리를 만들지 못했습니다/.test(t.textContent)) }));
+  assert(quiet.status === '' && !quiet.toast, '내려받지 않겠다고 했는데 무언가 진행됨: ' + JSON.stringify(quiet));
+  asked = page.waitForEvent('dialog');
+  await page.click('#tts-make');
+  await (await asked).accept();
+  await waitToast(/목소리를 만들지 못했습니다: 인터넷에서 목소리 모델을 받아 오지 못했습니다/, 60000);
+  await page.waitForFunction(() => !document.querySelector('#tts-make').disabled && document.querySelector('#tts-cancel').hidden);
+  assert(/인터넷에서 목소리 모델을 받아 오지 못했습니다/.test(await page.textContent('#tts-status')) && (await tracksNow()).length === 0, '모델을 못 받았을 때 안내가 남지 않거나 소리가 얹힘');
+});
+
 // 그리는 횟수 칸은 접혀 있는 「고급 설정」 안에 있어서, 펼치지 않고 값만 넣는다
 const setSteps = (n) => page.evaluate((n) => { document.querySelector('#ai-steps').value = n; }, n);
 const aiReady = async () => {
@@ -1708,6 +1899,74 @@ if (ONLINE) {
     assert(r.edgeAi > r.edgePlain * 1.05, `그냥 늘린 것보다 또렷하지 않음 (${r.edgePlain.toFixed(2)} → ${r.edgeAi.toFixed(2)})`);
     assert(r.seam < r.near + 6, `조각 경계에 이음매가 보임 (${r.seam.toFixed(2)} vs ${r.near.toFixed(2)})`);
     await page.click('.lightbox .lightbox-close');
+  });
+
+  await step('[온라인] 목소리 모델이 실제로 글을 읽어 내레이션을 만든다', async () => {
+    await resetAudio();
+    // 6초짜리 그림 샷 하나를 깔고 1초에 멈춰 둔다
+    await page.evaluate(async (img) => {
+      const { state, touchShots } = await import('./src/state.js');
+      const { newShot } = await import('./src/video/timeline.js');
+      state.shots = [newShot({ srcA: img, cameras: ['dolly-in'], duration: 6 })];
+      touchShots();
+    }, imgA);
+    await page.click('.tabs button[data-tab=scene]');
+    await page.waitForFunction(() => Math.abs(window.__smoothie.stage.total() - 6) < 0.05);
+    await page.evaluate(() => window.__smoothie.stage.seek(1));
+    if (await page.locator('#tts-form').isHidden()) await page.click('#scene-tts-open');
+    await page.fill('#tts-text', '안녕하세요. 오늘은 날씨가 참 좋아요.');
+    await page.selectOption('#tts-voice', 'F1');
+    await page.selectOption('#tts-speed', '1.05');
+    await page.selectOption('#tts-lang', 'auto');
+    const t0 = Date.now();
+    const asked = page.waitForEvent('dialog');
+    await page.click('#tts-make');
+    const dialog = await asked;
+    assert(/약 400MB/.test(dialog.message()), '처음 내려받기 전에 크기를 알리지 않음: ' + dialog.message());
+    await dialog.accept();
+    await waitToast(/내레이션\(0:0\d\.\d\)을 만들어 0:01\.0 자리에 얹었습니다/, 900000);
+    const took = Math.round((Date.now() - t0) / 1000);
+    const r = await page.evaluate(async () => {
+      const { state } = await import('./src/state.js');
+      const a = (await (await import('./src/lib/assets.js')).listAssets()).find((x) => x.meta?.source === 'tts');
+      const bytes = await a.blob.arrayBuffer();
+      const v = new DataView(bytes);
+      const pcm = new Int16Array(bytes, 44);
+      const rate = v.getUint32(24, true);
+      let first = -1, last = -1, peak = 0;
+      for (let i = 0; i < pcm.length; i++) { const x = Math.abs(pcm[i]) / 32767; if (x > peak) peak = x; if (x > 0.01) { if (first < 0) first = i; last = i; } }
+      const mix = await (await import('./src/video/audio.js')).renderMix(state.shots, state.audio.tracks);
+      const d = mix.getChannelData(0);
+      const rms = (t0, t1) => { let s = 0; const i0 = Math.floor(t0 * mix.sampleRate), i1 = Math.floor(t1 * mix.sampleRate); for (let i = i0; i < i1; i++) s += d[i] * d[i]; return Math.sqrt(s / (i1 - i0)); };
+      return { id: a.id, meta: a.meta, rate, channels: v.getUint16(22, true), seconds: pcm.length / rate, lead: first / rate, tail: (pcm.length - 1 - last) / rate, peak, before: rms(0.1, 0.9), during: rms(1.1, 2.3), tracks: state.audio.tracks.map((t) => ({ asset: t.asset, start: t.start, volume: t.volume })) };
+    });
+    console.log(`    → ${r.seconds.toFixed(2)}초 · ${r.rate}Hz · 내려받기까지 ${took}초 · 가장 큰 소리 ${r.peak.toFixed(2)} · 앞 여백 ${r.lead.toFixed(2)}초 · 뒤 여백 ${r.tail.toFixed(2)}초 · 섞은 결과 세기: 얹기 전 ${r.before.toFixed(4)}, 말하는 동안 ${r.during.toFixed(4)}`);
+    assert(r.meta.lang === 'ko' && r.meta.voice === 'F1' && r.meta.ext === 'wav' && r.rate === 44100 && r.channels === 1, '목소리 기록이 예상과 다름: ' + JSON.stringify(r.meta));
+    assert(r.seconds > 1.5 && r.seconds < 8 && Math.abs(r.meta.duration - r.seconds) < 0.02, `두 문장을 읽은 길이로 보기 어려움 (${r.seconds.toFixed(2)}초)`);
+    assert(r.peak > 0.1 && r.peak <= 1, `목소리가 너무 작거나 깨짐 (가장 큰 소리 ${r.peak})`);
+    assert(r.lead < 0.1 && r.tail < 0.1, `앞뒤의 조용한 부분이 잘리지 않음 (앞 ${r.lead.toFixed(2)}초, 뒤 ${r.tail.toFixed(2)}초)`);
+    assert(r.tracks.length === 1 && r.tracks[0].asset === r.id && r.tracks[0].start === 1 && r.tracks[0].volume === 1, '멈춰 둔 자리(1초)에 얹히지 않음: ' + JSON.stringify(r.tracks));
+    assert(r.before < 0.001 && r.during > 0.01, `섞은 결과에서 목소리가 제자리에 없음 (얹기 전 ${r.before}, 말하는 동안 ${r.during})`);
+    // 받아 둔 모델을 다시 쓴다. 같은 시드면 같은 소리가 나오고, 목소리를 바꾸면 달라진다. 영어 글은 영어로 읽는다
+    const again = await page.evaluate(async () => {
+      const { narrate, ttsModelCached } = await import('./src/engines/tts.js');
+      const cached = await ttsModelCached();
+      const hash = async (b) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await b.arrayBuffer()))].map((x) => x.toString(16).padStart(2, '0')).join('').slice(0, 16);
+      const a = await narrate({ text: '네, 좋아요.', voice: 'F1', seed: 7 });
+      const b = await narrate({ text: '네, 좋아요.', voice: 'F1', seed: 7 });
+      const c = await narrate({ text: '네, 좋아요.', voice: 'M2', seed: 7 });
+      const e = await narrate({ text: 'Good morning.', seed: 7 });
+      const f = await narrate({ text: '네, 좋아요.', voice: 'M2', seed: 7, speed: 1.25 });
+      return { cached, a: await hash(a.blob), b: await hash(b.blob), c: await hash(c.blob), secs: [a.seconds, c.seconds, e.seconds], fast: f.seconds, lang: e.lang };
+    });
+    console.log(`    → 같은 시드 ${again.a} = ${again.b} · 다른 목소리 ${again.c} · 길이 ${again.secs.map((s) => s.toFixed(2)).join(' / ')}초 · 빠르게 ${again.fast.toFixed(2)}초 · 영어 글 → ${again.lang}`);
+    assert(again.cached, '받아 둔 모델을 알아보지 못함 (다음에도 다시 내려받게 됨)');
+    assert(again.a === again.b && again.a !== again.c, '같은 시드인데 소리가 다르거나, 목소리를 바꿔도 같음: ' + JSON.stringify(again));
+    assert(again.lang === 'en' && again.secs.every((s) => s > 0.3 && s < 5), '짧은 글의 길이·말이 예상과 다름: ' + JSON.stringify(again));
+    // 짧은 대사는 말할 시간이 모자라면 뒷말이 빠진다("네, 좋아요." → "네", 0.34초). 온전하면 0.8초쯤이다 — 귀 대신 길이로 본다
+    assert(again.secs[1] > 0.6 && again.fast > 0.6, `짧은 대사의 뒷말이 빠진 것으로 보임 (보통 ${again.secs[1].toFixed(2)}초, 빠르게 ${again.fast.toFixed(2)}초)`);
+    await resetAudio();
+    await resetShots();
   });
 }
 

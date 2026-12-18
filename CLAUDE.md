@@ -50,6 +50,10 @@ npm start            # http://127.0.0.1:8080
 - 영상 클립 점검은 `tests/fixtures/`의 1초짜리 영상을 갤러리에 올려서 한다(`#gallery-file`에 `setInputFiles`). 앞 절반은 파랑, 뒤 절반은 주황이라 `clipFrame(t)`로 미리보기 색을 읽어 자르기·순서가 맞는지 본다. 내보낸 파일의 색도 같은 식으로 확인한다.
 - 소리 점검은 귀 대신 숫자로 한다: `toneWav(hz, 초)`로 한 가지 높이의 음만 나는 WAV를 만들어 올리고, `tones('export' | 'mix', [[hz, t0, t1], …])`로 내보낸 파일(또는 섞은 결과) 속 그 음의 세기를 구간별로 잰다. 클립의 소리는 440Hz(세기 0.125). 영상 끝에서 잘리는 소리는 마지막 1초 동안 줄어드니 그 구간을 "그대로"라고 보지 않는다. 끝나면 `resetAudio()`.
 - `AudioEncoder`는 https나 localhost에서만 있다(`about:blank`에서는 undefined). 이 Chromium(리눅스)은 AAC(`mp4a.40.2`)를 만들지 못하고 Opus만 된다 → MP4에도 Opus가 들어간다. AAC 경로는 여기서 돌지 않으니 됐다고 쓰지 않는다. H.264를 못 쓰는 브라우저(WebM 경로)는 `VideoEncoder.isConfigSupported`를 잠깐 바꿔 흉내 낸다(끝나면 되돌린다).
+- 내레이션(글 → 목소리)의 진짜 모델은 `[온라인]` 단계에서만 돈다(398MB를 받는다). 오프라인 점검은 워커 자리에 가짜를 끼운다: `page.route('**/src/engines/tts.worker.js', …)`로 660Hz 음을 돌려주는 워커를 내주고 페이지를 새로 고친다(워커는 한 번 만들면 계속 쓰기 때문). 가짜 워커는 받은 일을 `BroadcastChannel('tts-mock')`로 알려 준다. 끝나면 `unroute` 하고 다시 새로 고친다.
+- **페이지를 새로 고친 단계는 씬빌더 탭을 한 번 열어 두고 끝낸다.** 새로 고치면 미리보기(`stage.mode`)가 `draft`로 돌아가, 뒤 단계의 `stage.total()`이 씬빌더 전체가 아니라 샷 하나의 길이를 돌려준다.
+- `confirm()` 창은 누르기 **전에** `page.waitForEvent('dialog')`를 걸어 두고 받는다. 내레이션은 목소리 모델을 받아 두지 않았으면 만들기 전에 한 번 묻는다.
+- 목소리가 맞는 말을 하는지는 귀 대신 음성 인식으로 본다: 만든 WAV를 Whisper(small)에 넣어 되받아 적은 글을 넣은 글과 견준다(자동 점검에는 없다 — 모델이 1GB). 개발 환경에서는 Hugging Face 파이썬 내려받기가 멈추므로 모델 파일을 curl로 `huggingface.co/<저장소>/resolve/main/<파일>`에서 받아 폴더째 읽히고 `HF_HUB_OFFLINE=1`로 돌린다. 44.1kHz → 16kHz는 `scipy.signal.resample_poly`로 직접 바꾼다(torchaudio 없음). 되받아 적은 글은 숫자를 숫자로 적고 소리가 같은 말을 다르게 적으니, 다르다고 바로 목소리 탓으로 쓰지 않는다.
 - AI 영상 탭의 그리는 횟수(`#ai-steps`)는 접힌 「고급 설정」 안에 있어 `page.fill`이 기다리다 멈춘다. `setSteps(n)`으로 넣는다.
 - 무료 이미지 서버 모의 응답(`cloudRoute`)은 필요한 단계에서만 `page.route(CLOUD_URL, cloudRoute)`로 켜고 끝나면 끈다.
 - 점검이 멈추면 그때 화면에 떠 있던 안내와 실패한 요청이 함께 찍힌다.
@@ -78,6 +82,7 @@ npm start            # http://127.0.0.1:8080
 | `src/engines/comfy-image.js` | 이미지 탭의 「내 PC (ComfyUI)」 엔진. `@캐릭터`가 있으면 기준 그림을 올리고 FLUX.2 klein 으로 그린다 |
 | `src/engines/depth*.js` | 깊이 추정 (Depth Anything V2 Small, 워커) + 간이 깊이 + 다듬기 |
 | `src/engines/translate*.js` | 한국어 프롬프트 → 영어 (Chrome 내장 번역기 → opus-mt-ko-en 워커 → 원문 순서로 시도). 낱말 사전(`GLOSSARY`) 포함 |
+| `src/engines/tts*.js` | 내레이션(글 → 목소리). `tts-text.js`(글 다듬기·조각 나누기·WAV 만들기 — DOM 없이 워커와 화면이 함께 쓴다), `tts.worker.js`(Supertonic 3을 ONNX Runtime Web·WASM으로. 받은 파일은 Cache Storage `smoothie-tts-v1`), `tts.js`(`narrate()` → WAV Blob, `narrationProblem()`, `ttsModelCached()`). 마지막에 고른 목소리·빠르기는 localStorage `smoothie:tts:v1` |
 | `src/engines/upscale*.js` | AI 확대 (Real-ESRGAN, ONNX Runtime Web 워커). 조각으로 나눠 처리 |
 | `src/engines/gpu.js` | 쓸 만한 GPU 고르기. 소프트웨어 흉내 GPU는 CPU(WASM)보다 느려서 제외한다 |
 | `vendor/models/` | 사이트에 함께 싣는 작은 모델 (지금은 AI 확대 모델 4.9MB). `tools/`에 변환 스크립트 |
@@ -103,6 +108,7 @@ npm start            # http://127.0.0.1:8080
 - **이미지 엔진**: `generate({ prompt, width, height, seed, signal, onStatus, refs })`가 Blob을 돌려주는 객체를 만들어 `image-tab.js`의 엔진 선택에 연결한다. 캐릭터 기준 그림을 볼 수 있는 엔진이면 `referenceReady()`가 true를 돌려주게 하고, `refs`(Blob 배열, 프롬프트의 image 1·image 2 순서)를 받아 쓴다. 볼 수 없는 엔진은 `refs`를 무시하면 된다(프롬프트에 생김새 설명이 붙어서 온다).
 - **캐릭터가 나오는 프롬프트**: 직접 조립하지 말고 `generateImage()`(이미지)나 `castPrompt()`(그 밖)를 거친다. 이름은 번역하는 동안 `X`·`Y`·`Z`·`W`로 지키고, 번역이 이름을 빠뜨리면 앞에 덧붙인다.
 - **씬빌더에 넣을 수 있는 것**: 갤러리의 영상은 `addClipToScene(asset, { clipStart })`(`src/ui/cards.js`)로 넣는다. 소리(`kind: 'audio'` 에셋, `addAudioAsset`)는 `addTrackToScene(asset)`으로 얹는다 — 만든 소리(내레이션·음악)도 소리 에셋으로 갤러리에 넣고 이 길을 탄다. 클립 샷은 깊이·카메라를 쓰지 않는다(평평한 깊이 `FLAT_DEPTH`).
+- **만든 목소리**: `narrate()`의 결과를 `addNarrationAsset(result, 글)`로 갤러리에 넣고 `addTrackToScene(asset, { start, volume, quiet })`로 얹는다. 목소리 모델·목소리 목록을 바꾸면 `tts.worker.js`의 `REPO`(판을 고정한 주소)·`MODELS`(파일 크기)와 `tts.js`의 `TTS_VOICES`·`TTS_MODEL_MB`를 같이 고친다. 모델 라이선스(OpenRAIL-M)의 쓰임 제한 안내(화면의 `.tts-note`, README)는 지우지 않는다. 화면에 내놓는 말(언어)은 실제로 만들어 음성 인식으로 되받아 적어 본 것만 넣는다. 조각의 길이 계산(`tts.worker.js`의 `PAD`·`SHORT_EXTRA`)을 건드리면 짧은 대사("네, 좋아요." "응, 알았어." 같은 한 음절 + 쉼표 + 한 낱말)를 목소리 여럿·빠르기 셋으로 만들어 되받아 적어 본다 — 시간이 모자라면 뒷말이 통째로 빠지는데 오류 없이 지나간다.
 - **AI 영상의 크기·길이·초안·조각 수**: `comfy-workflows.js`의 `VIDEO_SIZES`·`VIDEO_LENGTHS`·`DRAFT_SIZES`·`VIDEO_PARTS`. Wan 2.2 5B는 가로·세로가 32의 배수여야 한다. 초안 크기는 480p급 아래로 내리지 않는다(448×256은 실제 모델에서 그림이 뭉개졌다).
 - **내 PC(ComfyUI) 작업 프리셋**: `comfy-workflows.js`에 API 형식 그래프를 돌려주는 함수를 더하고, 필요한 노드·모델 파일을 `connectComfy()`의 `object_info` 목록과 `findWanModels()` 같은 확인 함수로 먼저 검사한다. 노드 이름과 입력 이름은 짐작하지 말고 ComfyUI 소스나 `/object_info` 응답으로 확인한다(선택 목록은 `[[값…], {…}]`과 `["COMBO", {options}]` 두 모양이 있다). ComfyUI(GPL-3.0)의 코드는 이 저장소에 넣지 않는다.
 - **내 PC용 모델 파일을 바꾸거나 더하면** `tools/windows/setup.py`의 `MODELS`도 같이 고친다(파일 이름·폴더·주소·크기·SHA-256). 크기와 해시는 Hugging Face의 `/api/models/<저장소>/tree/main/<폴더>` 응답(`lfs.size`, `lfs.oid`)에서 읽는다. 점검이 앱의 목록과 맞춰 본다.

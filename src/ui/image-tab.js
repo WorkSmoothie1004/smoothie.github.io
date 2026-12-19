@@ -34,6 +34,9 @@ export const IMAGE_SIZES = [
   { id: '3:4', name: '3:4', width: 864, height: 1152 },
 ];
 
+/** 영상의 화면비에 맞는 그림 크기(IMAGE_SIZES 의 id). 대본·씬빌더에서 장면 그림을 그릴 때 쓴다 */
+export const sizeIdForAspect = (aspect) => ({ '16:9': '16:9', '9:16': '9:16', '1:1': '1:1', '4:5': '3:4', '21:9': '16:9' })[aspect] || '16:9';
+
 const ENGINES = { cloud: cloudEngine, local: localEngine, comfy: comfyEngine };
 
 /**

@@ -9,6 +9,7 @@ import { audioOf } from '../video/audio.js';
 import { stage } from './stage.js';
 import { outputControls } from './video-tab.js';
 import { pickVideo, pickAudio, addClipToScene, addTrackToScene, addNarrationAsset } from './cards.js';
+import { generateImage, sizeIdForAspect } from './image-tab.js';
 import { narrate, narrationProblem, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_LANGS, TTS_MAX_CHARS, TTS_MODEL_MB, TTS_LICENSE_URL } from '../engines/tts.js';
 
 const TTS_KEY = 'smoothie:tts:v1'; // 마지막에 고른 목소리·빠르기·말
@@ -270,6 +271,56 @@ export function initSceneTab(root) {
     touchShots();
   }
 
+  // 장면 그림 다시 그리기: 샷은 그대로 두고 그림만 바꾼다 → 샷에 묶인 목소리·자막·길이·카메라가 남는다
+  const redraw = { id: null, text: '', style: 'none', busy: false, status: '', abort: null };
+  const REDRAW_HINT = '설명을 고쳐도 됩니다. 목소리·자막·길이는 그대로 둡니다.';
+
+  async function runRedraw(shotId) {
+    const text = redraw.text.trim();
+    if (!text) return toast('그림 설명을 적어 주세요', 'warn');
+    redraw.busy = true;
+    redraw.abort = new AbortController();
+    redraw.status = '그리는 중…';
+    await render();
+    try {
+      const image = await generateImage({
+        prompt: text, styleId: redraw.style, sizeId: sizeIdForAspect(state.output.aspect), signal: redraw.abort.signal,
+        onStatus: (m) => { redraw.status = m; const p = strip.querySelector('.shot-redraw .hint'); if (p) p.textContent = m; },
+        meta: { note: '장면 다시 그리기' },
+      });
+      const target = state.shots.find((x) => x.id === shotId);
+      if (target) {
+        target.srcA = image.id;
+        toast('장면 그림을 바꿨습니다. 앞 그림은 갤러리에 남아 있습니다', 'ok');
+      } else {
+        toast('그리는 동안 그 샷이 지워졌습니다. 새 그림은 갤러리에 있습니다', 'warn');
+      }
+      redraw.id = null;
+      redraw.status = '';
+    } catch (e) {
+      redraw.status = e.name === 'AbortError' ? '멈췄습니다.' : `그리지 못했습니다: ${e.message}`;
+      if (e.name !== 'AbortError') toast(redraw.status, 'error');
+    } finally {
+      redraw.busy = false;
+      redraw.abort = null;
+      touchShots();
+    }
+  }
+
+  function redrawPanel(shot) {
+    const box = el('textarea', { rows: 3, 'aria-label': '그림 설명', disabled: redraw.busy, oninput: () => { redraw.text = box.value; } });
+    box.value = redraw.text;
+    return el('div', { class: 'shot-redraw' },
+      box,
+      el('div', { class: 'row tight' },
+        el('button', { class: 'btn btn-small btn-accent', dataset: { act: 'redraw-go' }, disabled: redraw.busy, onclick: () => runRedraw(shot.id) }, '다시 그리기'),
+        el('button', {
+          class: 'btn btn-small', dataset: { act: 'redraw-close' },
+          onclick: () => { if (redraw.busy) redraw.abort?.abort(); else { redraw.id = null; redraw.status = ''; render(); } },
+        }, redraw.busy ? '멈추기' : '닫기')),
+      el('p', { class: 'hint', 'aria-live': 'polite' }, redraw.status || REDRAW_HINT));
+  }
+
   async function render() {
     const { items, total } = layout(state.shots);
     summary.textContent = state.shots.length ? `총 ${state.shots.length}샷 · ${fmtTime(total)}` : '';
@@ -284,6 +335,9 @@ export function initSceneTab(root) {
       items.map(async ({ shot, start }, i) => {
         const url = await thumbUrlById(shot.srcA);
         const isClip = shot.kind === 'clip';
+        // 프롬프트로 만든 그림이면 그 설명을 불러와 「다시 그리기」를 내놓는다 (올린 사진·영상 클립·시작·끝 프레임 샷은 해당 없음)
+        const made = !isClip && shot.mode !== 'morph' ? (await getAsset(shot.srcA))?.meta : null;
+        const canRedraw = !!(made?.prompt && made.source === 'generated');
         const names = isClip ? '영상 클립' : shot.cameras.map((c) => CAMERA_BY_ID[c]?.name).filter(Boolean).join(' + ') || '고정';
         // 클립은 영상 길이 안에서만 늘이고 줄일 수 있다: 앞을 잘라 내고(clipStart), 남은 것 중 얼마를 쓸지(duration) 정한다
         const dur = isClip
@@ -337,8 +391,14 @@ export function initSceneTab(root) {
               class: 'btn btn-small', title: '영상 탭에서 편집',
               onclick: () => { state.draft = cloneShot(shot); state.editingId = shot.id; touchDraft(); bus.emit('tab:show', 'video'); },
             }, '편집'),
+            canRedraw ? el('button', {
+              class: 'btn btn-small', dataset: { act: 'redraw' }, disabled: redraw.busy,
+              title: '이 장면의 그림만 다시 그립니다. 목소리·자막·길이는 그대로 둡니다', 'aria-label': '그림 다시 그리기',
+              onclick: () => { Object.assign(redraw, { id: redraw.id === shot.id ? null : shot.id, text: made.prompt, style: made.style || 'none', status: '' }); render(); },
+            }, '🎲 다시 그리기') : null,
             el('button', { class: 'btn btn-small', title: '삭제', 'aria-label': '삭제', onclick: () => { state.shots.splice(i, 1); touchShots(); } }, '🗑')
-          )
+          ),
+          canRedraw && redraw.id === shot.id ? redrawPanel(shot) : null
         );
       })
     );

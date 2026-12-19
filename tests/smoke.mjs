@@ -1063,7 +1063,9 @@ await step('씬빌더: 영상 클립을 올려 넣고 자르고, 그림 샷과 �
     await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('내보낸 영상을 읽지 못함')); });
     const colors = [];
     for (const t of times) {
+      const shown = (await import('./src/lib/util.js')).frameShown(v, t, 3000);
       await new Promise((res) => { v.onseeked = res; v.currentTime = t; });
+      await shown; // seeked 직후에는 아직 옛 장면(또는 검은 화면)일 수 있다
       const c = new OffscreenCanvas(64, 36);
       const x = c.getContext('2d');
       x.drawImage(v, 0, 0, 64, 36);
@@ -1660,7 +1662,9 @@ await step('씬빌더: 자막을 넣으면 미리보기와 내보낸 영상에 �
     await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('내보낸 영상을 읽지 못함')); });
     const white = [];
     for (const t of times) {
+      const shown = (await import('./src/lib/util.js')).frameShown(v, t, 3000);
       await new Promise((res) => { v.onseeked = res; v.currentTime = t; });
+      await shown; // seeked 직후에는 아직 옛 장면(또는 검은 화면)일 수 있다
       const W = v.videoWidth, H = v.videoHeight;
       const c = new OffscreenCanvas(W, H);
       const x = c.getContext('2d');
@@ -1928,6 +1932,86 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
   await mockTranslator();
   await page.click('.tabs button[data-tab=scene]');
   await page.waitForFunction(() => window.__smoothie.stage.mode === 'scene');
+});
+
+await step('씬빌더: 장면 그림만 다시 그려도 그 샷의 길이·카메라·자막은 그대로 남는다 (모의 서버)', async () => {
+  await resetShots();
+  await resetCaptions();
+  const pic = (color) => page.evaluate(async (color) => {
+    const c = new OffscreenCanvas(320, 180);
+    const x = c.getContext('2d');
+    x.fillStyle = color; x.fillRect(0, 0, 320, 180);
+    return Array.from(new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer()));
+  }, color);
+  const box = { urls: [], fail: false, body: Buffer.from(await pic('#205080')) };
+  const route = (r) => {
+    box.urls.push(decodeURIComponent(new URL(r.request().url()).pathname).replace(/^\/prompt\//, ''));
+    const cors = { 'access-control-allow-origin': '*' };
+    if (box.fail) return r.fulfill({ status: 400, headers: { ...cors, 'content-type': 'application/json' }, body: '{"error":"bad"}' });
+    return r.fulfill({ status: 200, headers: { ...cors, 'content-type': 'image/png' }, body: box.body });
+  };
+  await page.route(CLOUD_URL, route);
+  const engineBefore = await page.evaluate(async () => { const { state } = await import('./src/state.js'); const e = state.engine; state.engine = 'cloud'; return e; });
+  // 프롬프트로 만든 그림 샷(자막이 묶여 있다)과 올린 사진 샷을 하나씩 둔다
+  const first = await page.evaluate(async (uploaded) => {
+    const { state, touchShots, touchCaptions } = await import('./src/state.js');
+    const { newShot, newCaption } = await import('./src/video/timeline.js');
+    const { generateImage } = await import('./src/ui/image-tab.js');
+    const image = await generateImage({ prompt: 'sunset over the sea', styleId: 'watercolor', sizeId: '16:9' });
+    const shot = newShot({ srcA: image.id, cameras: ['orbit-left'], duration: 3.5 });
+    state.shots = [shot, newShot({ srcA: uploaded, cameras: ['static'], duration: 2 })];
+    state.captions.items.push(newCaption('바다가 보인다', 0.4, 2, { shot: shot.id }));
+    touchShots();
+    touchCaptions();
+    return { shot: shot.id, asset: image.id };
+  }, imgA);
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForFunction(() => document.querySelectorAll('#shot-strip .shot-card').length === 2 && document.querySelector('#shot-strip .shot-card:nth-child(1) [data-act="redraw"]'));
+  assert((await page.locator('#shot-strip .shot-card:nth-child(2) [data-act="redraw"]').count()) === 0, '올린 사진 샷에도 「다시 그리기」가 나옴');
+  await page.click('#shot-strip .shot-card:nth-child(1) [data-act="redraw"]');
+  await page.waitForSelector('#shot-strip .shot-redraw textarea');
+  assert((await page.inputValue('#shot-strip .shot-redraw textarea')) === 'sunset over the sea', '다시 그리기 칸에 그 그림의 설명이 들어 있지 않음');
+
+  // 실패하면 샷은 그대로이고 칸이 열린 채 까닭을 알려 준다
+  box.fail = true;
+  box.urls.length = 0;
+  await page.click('#shot-strip [data-act="redraw-go"]');
+  await page.waitForFunction(() => /그리지 못했습니다/.test(document.querySelector('#shot-strip .shot-redraw .hint')?.textContent || ''), null, { timeout: 30000 });
+  let now = await page.evaluate(async () => { const { state } = await import('./src/state.js'); return state.shots.map((x) => [x.id, x.srcA, x.duration, x.cameras.join()]); });
+  assert(now[0][0] === first.shot && now[0][1] === first.asset && !(await page.isDisabled('#shot-strip [data-act="redraw-go"]')), '그리지 못했는데 샷이 바뀌었거나 다시 누를 수 없음');
+
+  // 설명을 고쳐 다시 그리면 그림만 바뀐다
+  box.fail = false;
+  box.body = Buffer.from(await pic('#f0f0f0'));
+  box.urls.length = 0;
+  await page.fill('#shot-strip .shot-redraw textarea', 'snowy mountain at dawn');
+  await page.click('#shot-strip [data-act="redraw-go"]');
+  await waitToast(/장면 그림을 바꿨습니다/, 30000);
+  await page.waitForFunction(() => !document.querySelector('#shot-strip .shot-redraw'));
+  now = await page.evaluate(async () => {
+    const { state } = await import('./src/state.js');
+    const { getAsset } = await import('./src/lib/assets.js');
+    const a = await getAsset(state.shots[0].srcA);
+    return { shots: state.shots.map((x) => [x.id, x.srcA, x.duration, x.cameras.join()]), meta: a.meta, caps: state.captions.items.map((c) => [c.text, c.shot, c.start, c.end]) };
+  });
+  assert(now.shots.length === 2 && now.shots[0][0] === first.shot && now.shots[0][1] !== first.asset && now.shots[0][2] === 3.5 && now.shots[0][3] === 'orbit-left', '다시 그린 뒤 샷이 예상과 다름: ' + JSON.stringify(now.shots));
+  assert(now.meta.prompt === 'snowy mountain at dawn' && now.meta.style === 'watercolor' && /^snowy mountain at dawn, watercolor/.test(box.urls.at(-1)), '고친 설명·같은 그림체로 그리지 않음: ' + JSON.stringify([now.meta, box.urls]));
+  assert(JSON.stringify(now.caps) === JSON.stringify([['바다가 보인다', first.shot, 0.4, 2]]), '다시 그렸더니 샷에 묶인 자막이 바뀜: ' + JSON.stringify(now.caps));
+  // 미리보기에도 새 그림(밝은 색)이 나온다
+  await page.evaluate(() => { const st = window.__smoothie.stage; st.pause(); st.seek(1); });
+  await page.waitForFunction(() => {
+    const c = document.querySelector('#tab-scene canvas') || window.__smoothie.stage.canvas;
+    const t = document.createElement('canvas'); t.width = 8; t.height = 8;
+    const x = t.getContext('2d'); x.drawImage(c, 0, 0, 8, 8);
+    const d = x.getImageData(4, 1, 1, 1).data;
+    return d[0] > 180 && d[1] > 180 && d[2] > 180;
+  }, null, { timeout: 30000 });
+
+  await page.unroute(CLOUD_URL, route);
+  await page.evaluate(async (e) => { const { state, saveState } = await import('./src/state.js'); state.engine = e; saveState(); }, engineBefore);
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  await resetCaptions();
+  await resetShots();
 });
 
 // 그리는 횟수 칸은 접혀 있는 「고급 설정」 안에 있어서, 펼치지 않고 값만 넣는다

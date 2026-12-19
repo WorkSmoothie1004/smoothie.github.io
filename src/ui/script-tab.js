@@ -8,7 +8,7 @@ import { narrate, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_MODEL_MB, TTS_LICE
 import { newShot, newTrack, newCaption, layout } from '../video/timeline.js';
 import { state, ASPECTS, touchShots, touchAudio, touchCaptions, touchOutput } from '../state.js';
 import { thumbUrlById } from '../lib/assets.js';
-import { generateImage, STYLES } from './image-tab.js';
+import { generateImage, STYLES, sizeIdForAspect } from './image-tab.js';
 import { addNarrationAsset } from './cards.js';
 import { SHOT_MAX } from './scene-tab.js';
 import { stage } from './stage.js';
@@ -22,7 +22,6 @@ const GAPS = [{ id: 0.2, label: '짧게' }, { id: 0.35, label: '보통' }, { id:
 // 장면마다 번갈아 쓰는 잔잔한 카메라 (대사가 있는 장면이라 세게 움직이지 않는다)
 const CAMERAS = ['dolly-in', 'pan-right', 'zoom-out', 'truck-left', 'ken-burns', 'dolly-out', 'pan-left', 'crane-up'];
 // 출력 화면비에 가장 가까운 그림 크기 (image-tab.js 의 IMAGE_SIZES)
-const SIZE_FOR = { '16:9': '16:9', '9:16': '9:16', '1:1': '1:1', '4:5': '3:4', '21:9': '16:9' };
 const ENGINE_NAMES = { cloud: '무료 클라우드', local: '브라우저 안 (WebGPU)', comfy: '내 PC (ComfyUI)' };
 const round2 = (n) => Math.round(n * 100) / 100;
 const voiceName = (id) => (TTS_VOICES.find((v) => v.id === id)?.label || id).split(' · ')[0];
@@ -263,7 +262,7 @@ export function initScriptTab(root) {
           setState(at, 'draw');
           status.textContent = `${tag}그림을 그리는 중…`;
           image = await generateImage({
-            prompt: sc.prompt, styleId: style.value, sizeId: SIZE_FOR[state.output.aspect] || '16:9', signal,
+            prompt: sc.prompt, styleId: style.value, sizeId: sizeIdForAspect(state.output.aspect), signal,
             onStatus: (s) => { status.textContent = `${tag}${s}`; },
             meta: { note: '대본 장면', scene: at + 1 },
           });

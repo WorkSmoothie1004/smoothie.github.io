@@ -56,6 +56,7 @@ npm start            # http://127.0.0.1:8080
 - 목소리가 맞는 말을 하는지는 귀 대신 음성 인식으로 본다: 만든 WAV를 Whisper(small)에 넣어 되받아 적은 글을 넣은 글과 견준다(자동 점검에는 없다 — 모델이 1GB). 개발 환경에서는 Hugging Face 파이썬 내려받기가 멈추므로 모델 파일을 curl로 `huggingface.co/<저장소>/resolve/main/<파일>`에서 받아 폴더째 읽히고 `HF_HUB_OFFLINE=1`로 돌린다. 44.1kHz → 16kHz는 `scipy.signal.resample_poly`로 직접 바꾼다(torchaudio 없음). 되받아 적은 글은 숫자를 숫자로 적고 소리가 같은 말을 다르게 적으니, 다르다고 바로 목소리 탓으로 쓰지 않는다.
 - 자막이 화면에 찍혔는지는 `captionInk(t)`로 본다: 자막을 켰을 때와 껐을 때의 미리보기에서 흰 점 수의 차이를 위·가운데·아래 띠별로 센다. 자막 글꼴은 PC의 기본 글꼴이라(개발 환경은 WenQuanYi) 글자 모양·줄 수에 기대는 점검은 쓰지 않는다. 내려받는 파일 이름에 한글을 넣으면 이 Chromium은 이름을 `download`로 바꾼다 → 파일 이름은 영문으로 준다.
 - 대본 점검은 가짜 목소리 워커 `MOCK_TTS_SCRIPT`를 쓴다: 길이가 `0.6 + 0.08 × 글자 수`초로 정해져 있어 샷 길이·시작 시각을 숫자로 맞춰 볼 수 있고, 여자 목소리(F)는 660Hz·남자 목소리(M)는 330Hz 음을 내 누가 말했는지 `tones()`로 가린다. '천천히'가 든 줄은 끝나지 않는다(멈추기 점검용). 씬빌더에 올라간 것은 `sceneNow()`(샷·소리·자막을 타임라인 시각으로), 화면 안내는 `scriptStatus(정규식)`으로 본다. 대본의 장면 그림은 단계 안의 모의 서버(`scriptCloud`, `box.failAt`번째 요청에 400)로 받는다.
+- 점검에서 내보낸 영상 파일의 장면을 읽을 때도 `frameShown(v, t)`를 찾아가기 전에 걸어 두고 `seeked` 뒤에 기다린 다음 그린다. `seeked` 직후에 바로 그리면 드물게 검은 화면이 읽힌다(12/19에 한 번 걸림).
 - AI 영상 탭의 그리는 횟수(`#ai-steps`)는 접힌 「고급 설정」 안에 있어 `page.fill`이 기다리다 멈춘다. `setSteps(n)`으로 넣는다.
 - 무료 이미지 서버 모의 응답(`cloudRoute`)은 필요한 단계에서만 `page.route(CLOUD_URL, cloudRoute)`로 켜고 끝나면 끈다.
 - 점검이 멈추면 그때 화면에 떠 있던 안내와 실패한 요청이 함께 찍힌다.
@@ -113,6 +114,7 @@ npm start            # http://127.0.0.1:8080
 - **캐릭터가 나오는 프롬프트**: 직접 조립하지 말고 `generateImage()`(이미지)나 `castPrompt()`(그 밖)를 거친다. 이름은 번역하는 동안 `X`·`Y`·`Z`·`W`로 지키고, 번역이 이름을 빠뜨리면 앞에 덧붙인다.
 - **씬빌더에 넣을 수 있는 것**: 갤러리의 영상은 `addClipToScene(asset, { clipStart })`(`src/ui/cards.js`)로 넣는다. 소리(`kind: 'audio'` 에셋, `addAudioAsset`)는 `addTrackToScene(asset)`으로 얹는다 — 만든 소리(내레이션·음악)도 소리 에셋으로 갤러리에 넣고 이 길을 탄다. 클립 샷은 깊이·카메라를 쓰지 않는다(평평한 깊이 `FLAT_DEPTH`).
 - **샷에 묶이는 소리·자막**: 소리 조각(`newTrack`)과 자막(`newCaption`)에 `shot`(샷 id)을 주면 `start`·`end`가 그 샷의 시작에서 잰 시간이 된다(`anchorOf(item, layout(shots).items)`). 샷을 옮기면 따라가고, 샷을 지우면 `touchShots()`가 함께 지운다. 화면(씬빌더)은 타임라인 시각으로 보여 주고 고칠 때 다시 샷 기준으로 바꿔 적는다. 대본처럼 "이 장면에 딸린 것"은 묶고, 손으로 얹는 것은 묶지 않는다(`shot: null`).
+- **샷의 내용만 바꿀 때는 샷을 지우고 새로 넣지 않는다.** 샷 id가 바뀌면 묶인 목소리·자막이 함께 지워진다. 씬빌더의 「다시 그리기」(`runRedraw`)처럼 `shot.srcA`만 바꾸고 `touchShots()`를 부른다. 장면 그림의 크기는 `sizeIdForAspect(state.output.aspect)`로 고른다.
 - **대본 형식을 바꾸면** `src/lib/script.js`의 규칙과 대본 탭의 도움말(`.script-help`)·예시(`exampleScript()`)·README의 예시를 함께 고친다. 한 줄이 48자를 넘으면 문장 단위로 나눠 자막이 길어지지 않게 한다.
 - **만든 목소리**: `narrate()`의 결과를 `addNarrationAsset(result, 글)`로 갤러리에 넣고 `addTrackToScene(asset, { start, volume, quiet })`로 얹는다. 목소리 모델·목소리 목록을 바꾸면 `tts.worker.js`의 `REPO`(판을 고정한 주소)·`MODELS`(파일 크기)와 `tts.js`의 `TTS_VOICES`·`TTS_MODEL_MB`를 같이 고친다. 모델 라이선스(OpenRAIL-M)의 쓰임 제한 안내(화면의 `.tts-note`, README)는 지우지 않는다. 화면에 내놓는 말(언어)은 실제로 만들어 음성 인식으로 되받아 적어 본 것만 넣는다. 조각의 길이 계산(`tts.worker.js`의 `PAD`·`SHORT_EXTRA`)을 건드리면 짧은 대사("네, 좋아요." "응, 알았어." 같은 한 음절 + 쉼표 + 한 낱말)를 목소리 여럿·빠르기 셋으로 만들어 되받아 적어 본다 — 시간이 모자라면 뒷말이 통째로 빠지는데 오류 없이 지나간다.
 - **AI 영상의 크기·길이·초안·조각 수**: `comfy-workflows.js`의 `VIDEO_SIZES`·`VIDEO_LENGTHS`·`DRAFT_SIZES`·`VIDEO_PARTS`. Wan 2.2 5B는 가로·세로가 32의 배수여야 한다. 초안 크기는 480p급 아래로 내리지 않는다(448×256은 실제 모델에서 그림이 뭉개졌다).

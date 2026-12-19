@@ -4,7 +4,7 @@ import { SourceManager } from '../video/sources.js';
 import { frameAt, layout, assetIdsOf } from '../video/timeline.js';
 import { exportVideo } from '../video/exporter.js';
 import { AudioPreview, renderMix } from '../video/audio.js';
-import { placeCaptions, captionAt, drawCaption } from '../video/captions.js';
+import { placeCaptions, captionAt, drawCaption, loadCaptionFont, captionFontReady } from '../video/captions.js';
 import { FX_DEFAULTS } from '../video/fx.js';
 import { state, outputDims } from '../state.js';
 import { bus, el, fmtTime, fmtBytes, toast, downloadBlob, makeThumb } from '../lib/util.js';
@@ -60,6 +60,8 @@ class Stage {
     bus.on('shots:changed', () => this.mode === 'scene' && this.refresh());
     bus.on('output:changed', () => this.refresh());
     bus.on('captions:changed', () => { if (!this.playing) this.draw(); });
+    // 자막 글꼴이 읽히면 떠 있던 자막을 그 글꼴로 다시 그린다
+    loadCaptionFont().then(() => { if (!this.playing) this.draw(); });
     // 미리 듣기: 씬빌더에서 재생하는 동안 샷이나 소리가 바뀌면 바뀐 대로 다시 건다
     this.audio = new AudioPreview();
     bus.on('shots:changed', () => this._playAudio());
@@ -86,7 +88,7 @@ class Stage {
     if (!hit) return;
     const { width, height } = this.renderer;
     const c = state.captions;
-    const key = [hit.text, width, height, c.size, c.pos, c.look].join('\u0001');
+    const key = [hit.text, width, height, c.size, c.pos, c.look, captionFontReady()].join('\u0001');
     if (key !== this._capKey) {
       this._capCanvas ||= document.createElement('canvas');
       this._capCanvas.width = width;
@@ -227,6 +229,7 @@ class Stage {
     this.progress.hidden = false;
     try {
       await this.sources.ensureAll(ids);
+      await loadCaptionFont(); // 내보내는 영상의 자막도 함께 실은 글꼴로 찍는다 (못 읽으면 PC 글꼴)
       if (this.sources.hasPendingDepth(ids)) {
         label.textContent = 'AI 깊이 계산을 기다리는 중…';
         await this.sources.settle(ids);

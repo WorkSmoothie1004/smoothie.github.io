@@ -54,7 +54,7 @@ npm start            # http://127.0.0.1:8080
 - **페이지를 새로 고친 단계는 씬빌더 탭을 한 번 열어 두고 끝낸다.** 새로 고치면 미리보기(`stage.mode`)가 `draft`로 돌아가, 뒤 단계의 `stage.total()`이 씬빌더 전체가 아니라 샷 하나의 길이를 돌려준다.
 - `confirm()` 창이 뜨는 단추는 `clickAsk(선택자, 받아들일지)`로 누른다(창에 답하는 일을 누르기 **전에** 걸어 두고, 창의 글을 돌려준다). `page.waitForEvent('dialog')`를 걸고 `page.click`을 기다리는 식은 쓰지 않는다 — 창이 누르는 도중에 뜨면 click이 끝나지 않아 30초 뒤 멈추고, 열린 창 때문에 뒤 단계까지 멈춘다(12/19 온라인 점검에서 실제로 걸림). 내레이션·대본·목소리 들어 보기는 목소리 모델을 받아 두지 않았으면 만들기 전에 한 번 묻는다.
 - 목소리가 맞는 말을 하는지는 귀 대신 음성 인식으로 본다: 만든 WAV를 Whisper(small)에 넣어 되받아 적은 글을 넣은 글과 견준다(자동 점검에는 없다 — 모델이 1GB). 개발 환경에서는 Hugging Face 파이썬 내려받기가 멈추므로 모델 파일을 curl로 `huggingface.co/<저장소>/resolve/main/<파일>`에서 받아 폴더째 읽히고 `HF_HUB_OFFLINE=1`로 돌린다. 44.1kHz → 16kHz는 `scipy.signal.resample_poly`로 직접 바꾼다(torchaudio 없음). 되받아 적은 글은 숫자를 숫자로 적고 소리가 같은 말을 다르게 적으니, 다르다고 바로 목소리 탓으로 쓰지 않는다.
-- 자막이 화면에 찍혔는지는 `captionInk(t)`로 본다: 자막을 켰을 때와 껐을 때의 미리보기에서 흰 점 수의 차이를 위·가운데·아래 띠별로 센다. 자막 글꼴은 PC의 기본 글꼴이라(개발 환경은 WenQuanYi) 글자 모양·줄 수에 기대는 점검은 쓰지 않는다. 내려받는 파일 이름에 한글을 넣으면 이 Chromium은 이름을 `download`로 바꾼다 → 파일 이름은 영문으로 준다.
+- 자막이 화면에 찍혔는지는 `captionInk(t)`로 본다: 자막을 켰을 때와 껐을 때의 미리보기에서 흰 점 수의 차이를 위·가운데·아래 띠별로 센다. 자막은 함께 실은 글꼴로 그리지만 못 읽으면 PC 글꼴로 바뀌므로, 글자 모양·줄 수에 기대는 점검은 쓰지 않는다. 글꼴을 못 읽는 경우는 `page.route('**/vendor/fonts/**', r => r.abort())` 뒤에 새로 고쳐서 본다(글꼴은 한 번 읽으면 계속 쓰기 때문). 내려받는 파일 이름에 한글을 넣으면 이 Chromium은 이름을 `download`로 바꾼다 → 파일 이름은 영문으로 준다.
 - 대본 점검은 가짜 목소리 워커 `MOCK_TTS_SCRIPT`를 쓴다: 길이가 `0.6 + 0.08 × 글자 수`초로 정해져 있어 샷 길이·시작 시각을 숫자로 맞춰 볼 수 있고, 여자 목소리(F)는 660Hz·남자 목소리(M)는 330Hz 음을 내 누가 말했는지 `tones()`로 가린다. '천천히'가 든 줄은 끝나지 않는다(멈추기 점검용). 씬빌더에 올라간 것은 `sceneNow()`(샷·소리·자막을 타임라인 시각으로), 화면 안내는 `scriptStatus(정규식)`으로 본다. 대본의 장면 그림은 단계 안의 모의 서버(`scriptCloud`, `box.failAt`번째 요청에 400)로 받는다.
 - 점검에서 내보낸 영상 파일의 장면을 읽을 때도 `frameShown(v, t)`를 찾아가기 전에 걸어 두고 `seeked` 뒤에 기다린 다음 그린다. `seeked` 직후에 바로 그리면 드물게 검은 화면이 읽힌다(12/19에 한 번 걸림).
 - AI 영상 탭의 그리는 횟수(`#ai-steps`)는 접힌 「고급 설정」 안에 있어 `page.fill`이 기다리다 멈춘다. `setSteps(n)`으로 넣는다.
@@ -90,6 +90,7 @@ npm start            # http://127.0.0.1:8080
 | `src/engines/upscale*.js` | AI 확대 (Real-ESRGAN, ONNX Runtime Web 워커). 조각으로 나눠 처리 |
 | `src/engines/gpu.js` | 쓸 만한 GPU 고르기. 소프트웨어 흉내 GPU는 CPU(WASM)보다 느려서 제외한다 |
 | `vendor/models/` | 사이트에 함께 싣는 작은 모델 (지금은 AI 확대 모델 4.9MB). `tools/`에 변환 스크립트 |
+| `vendor/fonts/` | 사이트에 함께 싣는 글꼴 (자막용 Pretendard ExtraBold, SIL OFL 1.1). 라이선스 파일과 출처·해시(`README.md`)를 함께 둔다. `captions.js`의 `loadCaptionFont()`가 `Smoothie Caption`이라는 이름으로 읽어 쓴다 |
 | `src/video/camera.js` | 카메라 프리셋, 겹치기, 속도 연출, 안전 줌 계산 |
 | `src/video/fx.js` | 시각 효과 프리셋 |
 | `src/video/glsl.js` | 셰이더 (깊이 변위 장면 + 후처리) |
@@ -121,5 +122,6 @@ npm start            # http://127.0.0.1:8080
 - **내 PC(ComfyUI) 작업 프리셋**: `comfy-workflows.js`에 API 형식 그래프를 돌려주는 함수를 더하고, 필요한 노드·모델 파일을 `connectComfy()`의 `object_info` 목록과 `findWanModels()` 같은 확인 함수로 먼저 검사한다. 노드 이름과 입력 이름은 짐작하지 말고 ComfyUI 소스나 `/object_info` 응답으로 확인한다(선택 목록은 `[[값…], {…}]`과 `["COMBO", {options}]` 두 모양이 있다). ComfyUI(GPL-3.0)의 코드는 이 저장소에 넣지 않는다.
 - **내 PC용 모델 파일을 바꾸거나 더하면** `tools/windows/setup.py`의 `MODELS`도 같이 고친다(파일 이름·폴더·주소·크기·SHA-256). 크기와 해시는 Hugging Face의 `/api/models/<저장소>/tree/main/<폴더>` 응답(`lfs.size`, `lfs.oid`)에서 읽는다. 점검이 앱의 목록과 맞춰 본다.
 - 무거운 모델은 워커에서 돌리고, 내려받은 파일은 Cache Storage에 넣어 다시 받지 않게 한다.
+- **글꼴을 더하면** `vendor/fonts/`에 파일을 고치지 않고 그대로 싣고 라이선스 파일·출처·SHA-256을 `vendor/fonts/README.md`에 적는다. SIL OFL 글꼴은 고쳐서(부분 집합 포함) 실으면 이름을 바꿔야 하니 그대로 싣는다. 그리기 전에 `loadCaptionFont()`처럼 읽기를 기다리고, 그림 캐시 열쇠에 읽혔는지를 넣는다(읽히기 전 그림이 남지 않게).
 - 모델이 몇 MB 수준으로 작고 라이선스가 허락하면 `vendor/models/`에 함께 싣는다(외부 저장소가 사라져도 동작). 출처·해시·변환 방법을 `tools/`에 남긴다. 내려받은 가중치(pickle)는 torch로 바로 열지 말고 제한된 unpickler로 읽는다.
 - GPU를 쓸 때는 `pickGpuAdapter()`로 고른다. `'gpu' in navigator`만 보면 소프트웨어 GPU를 진짜로 착각한다.

@@ -24,7 +24,32 @@ export const CAPTION_FADE = 0.12;
 export const CAPTION_DEFAULT = 2.5;
 /** 한 화면에 보이는 줄 수의 한도. 넘는 글은 잘린다(자막을 나눠 쓰라고 화면에서 알린다) */
 export const CAPTION_MAX_LINES = 4;
-const FONT = '"Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Noto Sans CJK KR", system-ui, sans-serif';
+// 자막 글꼴: 사이트에 함께 싣는 Pretendard ExtraBold(SIL OFL 1.1, vendor/fonts). PC에 깔린 글꼴과 상관없이 같은 모양·같은 줄 나눔으로 찍힌다.
+// 못 읽으면(파일이 빠졌거나 막혔으면) 뒤의 PC 글꼴로 그린다.
+export const CAPTION_FONT_NAME = 'Smoothie Caption';
+export const CAPTION_FONT_URL = new URL('../../vendor/fonts/Pretendard-ExtraBold.woff2', import.meta.url).href;
+const FONT = `"${CAPTION_FONT_NAME}", "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Noto Sans CJK KR", system-ui, sans-serif`;
+let fontJob = null;
+let fontReady = false;
+/** 함께 실은 글꼴을 쓸 수 있게 됐는가 (그리는 쪽이 캐시를 가를 때 쓴다) */
+export const captionFontReady = () => fontReady;
+/** 자막 글꼴을 읽어 온다. 여러 번 불러도 한 번만 읽고, 실패해도 던지지 않는다 → 됐는지(true/false)를 돌려준다 */
+export function loadCaptionFont() {
+  if (!fontJob) {
+    fontJob = (async () => {
+      try {
+        const face = new FontFace(CAPTION_FONT_NAME, `url("${CAPTION_FONT_URL}")`, { weight: '800' });
+        await face.load();
+        document.fonts.add(face);
+        fontReady = true;
+      } catch {
+        fontReady = false;
+      }
+      return fontReady;
+    })();
+  }
+  return fontJob;
+}
 
 /**
  * 자막들이 타임라인의 언제 나오는지 계산한다(샷에 묶인 자막은 그 샷의 시작을 더한다). 묶인 샷이 없는 자막은 뺀다.

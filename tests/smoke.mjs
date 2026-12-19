@@ -1732,6 +1732,62 @@ const scriptStatus = (re, timeout = 60000) => page.waitForFunction((src) => new 
 // 「한 편 만들기」를 누른다. 목소리 모델을 받아도 되는지 물으면 그러라고 답한다
 const makeEpisode = () => clickAsk('#script-make');
 
+await step('자막 글꼴: 함께 실은 글꼴로 자막을 그리고, 글꼴을 못 읽어도 자막은 나온다', async () => {
+  // 실은 파일이 기록해 둔 그대로인지, 라이선스 파일이 함께 있는지
+  const fontFile = path.join(ROOT, 'vendor/fonts/Pretendard-ExtraBold.woff2');
+  const sha = (await import('node:crypto')).createHash('sha256').update(fs.readFileSync(fontFile)).digest('hex');
+  assert(sha === 'dd7c1e156f508eb962acc7a33a7a1896d1e0b71e11156fad96e731689ceb6dc3' && fs.readFileSync(path.join(ROOT, 'vendor/fonts/README.md'), 'utf8').includes(sha), '글꼴 파일이 기록해 둔 것과 다름: ' + sha);
+  assert(/SIL OPEN FONT LICENSE/.test(fs.readFileSync(path.join(ROOT, 'vendor/fonts/LICENSE-Pretendard.txt'), 'utf8')), '글꼴 라이선스 파일이 없음');
+  await resetShots();
+  await resetCaptions();
+  const setup = () => page.evaluate(async (img) => {
+    const { state, touchShots, touchCaptions } = await import('./src/state.js');
+    const { newShot, newCaption } = await import('./src/video/timeline.js');
+    state.shots = [newShot({ srcA: img, cameras: ['static'], duration: 3 })];
+    state.captions.items.length = 0;
+    state.captions.items.push(newCaption('오늘도 제일 예뻐', 0, 3));
+    touchShots();
+    touchCaptions();
+  }, imgA);
+  const fontNow = () => page.evaluate(async () => {
+    const cap = await import('./src/video/captions.js');
+    const ok = await cap.loadCaptionFont();
+    const c = new OffscreenCanvas(10, 10).getContext('2d');
+    c.font = `800 60px "${cap.CAPTION_FONT_NAME}", monospace`;
+    const mine = c.measureText('오늘도 제일 예뻐 Abc').width;
+    c.font = '800 60px monospace';
+    const other = c.measureText('오늘도 제일 예뻐 Abc').width;
+    return { ok, ready: cap.captionFontReady(), check: document.fonts.check(`800 60px "${cap.CAPTION_FONT_NAME}"`), mine, other, own: cap.CAPTION_FONT_URL.startsWith(location.origin + location.pathname.replace(/[^/]*$/, '') + 'vendor/fonts/') };
+  });
+  await setup();
+  await page.click('.tabs button[data-tab=scene]');
+  let f = await fontNow();
+  assert(f.ok && f.ready && f.check && f.own && Math.abs(f.mine - f.other) > 20, '함께 실은 글꼴을 읽지 못했거나 쓰지 않음: ' + JSON.stringify(f));
+  let ink = await captionInk(1);
+  assert(ink[2] > 300, '함께 실은 글꼴로 자막이 찍히지 않음: ' + JSON.stringify(ink));
+
+  // 글꼴 파일을 못 읽는 경우: 오류 없이 PC의 글꼴로 그린다
+  const block = (r) => r.abort();
+  await page.route('**/vendor/fonts/**', block);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.stage);
+  await setup();
+  await page.click('.tabs button[data-tab=scene]');
+  f = await fontNow();
+  assert(!f.ok && !f.ready, '글꼴을 막았는데 읽었다고 함: ' + JSON.stringify(f));
+  ink = await captionInk(1);
+  assert(ink[2] > 300, '글꼴을 못 읽었을 때 자막이 나오지 않음: ' + JSON.stringify(ink));
+  await page.unroute('**/vendor/fonts/**', block);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.stage);
+  await mockTranslator();
+  f = await fontNow();
+  assert(f.ok && f.ready, '다시 열었는데 글꼴을 읽지 못함: ' + JSON.stringify(f));
+  await resetCaptions();
+  await resetShots();
+  await page.click('.tabs button[data-tab=scene]'); // 새로 고친 단계는 씬빌더를 열어 두고 끝낸다
+});
+
 await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 만들어 씬빌더에 올리고, 멈춘 자리에서 이어 만든다 (모의 서버·가짜 목소리)', async () => {
   // 대본 읽기 (화면 없이 볼 수 있는 부분)
   const pure = await page.evaluate(async () => {

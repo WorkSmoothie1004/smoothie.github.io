@@ -28,6 +28,7 @@ MIME = {
     '.ico': 'image/x-icon',
     '.mp4': 'video/mp4',
     '.webm': 'video/webm',
+    '.woff2': 'font/woff2',
     '.wasm': 'application/wasm',
     '.txt': 'text/plain; charset=utf-8',
     '.md': 'text/markdown; charset=utf-8',

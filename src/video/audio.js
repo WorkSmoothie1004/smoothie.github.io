@@ -1,7 +1,7 @@
 // 소리: 씬빌더의 영상 클립에 든 소리와, 올린 소리 파일(음악·목소리)을 한데 섞는다.
 // 미리 듣기와 내보내기가 같은 계획(buildPlan)을 쓰므로, 들은 그대로 파일에 들어간다.
 import { getAsset } from '../lib/db.js';
-import { layout } from './timeline.js';
+import { layout, anchorOf } from './timeline.js';
 import { bus } from '../lib/util.js';
 
 /** 섞을 때 쓰는 표본 속도(Hz). 올린 소리는 읽을 때 이 속도로 맞춰진다. */
@@ -48,7 +48,7 @@ bus.on('asset:removed', (id) => decoded.delete(id));
  * 영상 클립의 소리는 그 샷이 나오는 동안만, 전환 구간에서는 앞 샷과 겹쳐 서서히 바뀐다.
  * 얹은 소리(음악·목소리)는 정한 시각부터 나고, 영상이 끝나면 함께 끝난다.
  * @param {object[]} shots
- * @param {Array<{asset:string,start:number,volume:number,loop:boolean}>} [tracks]
+ * @param {Array<{asset:string,start:number,volume:number,loop:boolean,shot?:string|null}>} [tracks]
  * @returns {Promise<{total:number, segments:Array<{buffer:AudioBuffer,when:number,offset:number,duration:number,gain:number,fadeIn:number,fadeOut:number,loop:boolean,from:'clip'|'track'}>}>}
  */
 export async function buildPlan(shots, tracks = []) {
@@ -69,7 +69,9 @@ export async function buildPlan(shots, tracks = []) {
     }),
     ...tracks.map(async (t) => {
       const gain = t.volume ?? 1;
-      const when = Math.max(0, Number(t.start) || 0);
+      const base = anchorOf(t, items); // 샷에 묶인 소리는 그 샷이 시작하는 때부터 센다
+      if (base == null) return;
+      const when = Math.max(0, base + (Number(t.start) || 0));
       if (!(gain > 0) || when >= total - 0.01) return;
       const buffer = await audioOf(t.asset);
       if (!buffer) return;

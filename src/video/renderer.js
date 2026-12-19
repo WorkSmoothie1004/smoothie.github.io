@@ -1,5 +1,5 @@
 // WebGL2 렌더러: 깊이 메쉬 장면 패스 → 후처리 패스
-import { SCENE_VS, SCENE_FS, QUAD_VS, POST_FS } from './glsl.js';
+import { SCENE_VS, SCENE_FS, QUAD_VS, POST_FS, OVERLAY_FS } from './glsl.js';
 import { CAM_DIST, cameraBasis, mat4View, mat4Perspective, mat4Mul } from './camera.js';
 import { FX_DEFAULTS, FX_KEYS } from './fx.js';
 
@@ -51,6 +51,8 @@ export class Renderer {
     this.showDepth = false; // true 면 색 대신 깊이 맵을 보여 준다
     this.scene = program(gl, SCENE_VS, SCENE_FS);
     this.post = program(gl, QUAD_VS, POST_FS);
+    this.overlay = program(gl, QUAD_VS, OVERLAY_FS);
+    this.overlayTex = null;
     this._buildGrid();
     this._buildQuad();
     this.fbos = [];
@@ -308,6 +310,44 @@ export class Renderer {
     gl.bindVertexArray(this.quadVao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
+  }
+
+  /** 덧그릴 그림(자막을 그린 캔버스, 출력과 같은 크기)을 올려 둔다. 그리는 것은 drawOverlay 가 한다. */
+  setOverlay(canvas) {
+    const gl = this.gl;
+    if (!this.overlayTex) {
+      this.overlayTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.overlayTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.overlayTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  }
+
+  /** 올려 둔 덧그림을 방금 그린 장면 위에 얹는다. alpha: 0(안 보임)~1 */
+  drawOverlay(alpha = 1) {
+    if (!this.overlayTex || !(alpha > 0)) return;
+    const gl = this.gl;
+    const { p, u } = this.overlay;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.width, this.height);
+    gl.useProgram(p);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.overlayTex);
+    gl.uniform1i(u.uTex, 0);
+    gl.uniform1f(u.uAlpha, Math.min(1, alpha));
+    gl.bindVertexArray(this.quadVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
   }
 
   snapshot(type = 'image/png', quality = 0.92) {

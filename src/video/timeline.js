@@ -43,7 +43,26 @@ export const cloneShot = (s) => ({ ...s, id: uid('shot'), cameras: [...s.cameras
  * @param {string} asset 갤러리의 소리 id
  * start: 타임라인의 몇 초부터 날지 · volume: 크기(1 = 원래 크기) · loop: 영상이 끝날 때까지 되풀이
  */
-export const newTrack = (asset, partial = {}) => ({ id: uid('trk'), asset, start: 0, volume: 0.8, loop: false, ...partial });
+export const newTrack = (asset, partial = {}) => ({ id: uid('trk'), asset, start: 0, volume: 0.8, loop: false, shot: null, ...partial });
+
+/**
+ * 자막 한 줄. start·end 는 초.
+ * shot(샷 id)을 주면 start·end 를 그 샷이 시작하는 때부터 센다 — 샷을 옮기거나 앞 샷의 길이를 바꿔도 함께 따라간다.
+ * 얹은 소리(newTrack)의 shot 도 같은 뜻이다.
+ */
+export const newCaption = (text, start, end, partial = {}) => ({ id: uid('cap'), text: String(text), start, end, shot: null, ...partial });
+
+/**
+ * 샷에 묶인 항목(소리·자막)이 기준으로 삼는 타임라인 시각.
+ * 묶이지 않았으면 0, 묶인 샷이 씬빌더에 없으면 null(그 항목은 나오지 않는다).
+ * @param {{shot?:string|null}} item
+ * @param {Array<{shot:object,start:number}>} items layout(shots).items
+ */
+export function anchorOf(item, items) {
+  if (!item.shot) return 0;
+  const it = items.find((x) => x.shot.id === item.shot);
+  return it ? it.start : null;
+}
 
 /** 영상 클립 샷에서 쓸 수 있는 가장 짧은 길이(초) */
 export const CLIP_MIN = 0.3;

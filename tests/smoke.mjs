@@ -121,7 +121,7 @@ await step('앱이 오류 없이 열린다', async () => {
   const info = await page.evaluate(() => ({ renderer: !!window.__smoothie.stage.renderer, err: window.__smoothie.stage.error }));
   assert(info.renderer, 'WebGL2 렌더러 생성 실패: ' + info.err);
   await page.evaluate(() => { localStorage.clear(); });
-  for (const t of ['character', 'video', 'ai', 'scene', 'gallery', 'image']) { await page.click(`.tabs button[data-tab=${t}]`); assert(await page.isVisible(`#tab-${t}`), `${t} 탭이 보이지 않음`); }
+  for (const t of ['character', 'script', 'video', 'ai', 'scene', 'gallery', 'image']) { await page.click(`.tabs button[data-tab=${t}]`); assert(await page.isVisible(`#tab-${t}`), `${t} 탭이 보이지 않음`); }
   assert(!errors.length, '콘솔 오류: ' + errors.join(' | '));
 });
 
@@ -1148,6 +1148,19 @@ const tones = (which, windows) => page.evaluate(async ({ which, windows }) => {
   };
   return { meta, duration: buf.duration, channels: buf.numberOfChannels, levels: windows.map(([hz, t0, t1]) => level(hz, t0, t1)) };
 }, { which, windows });
+// 누르면 confirm() 창이 뜨는 단추를 누르고, 창에 답한 뒤 창의 글을 돌려준다.
+// 창이 누르는 도중에 뜨면 page.click 이 창이 닫힐 때까지 끝나지 않으므로, 답하는 일을 누르기 전에 걸어 둔다.
+const clickAsk = async (selector, accept = true) => {
+  let msg = null;
+  const onDialog = (d) => { msg = d.message(); (accept ? d.accept() : d.dismiss()).catch(() => {}); };
+  page.once('dialog', onDialog);
+  await page.click(selector);
+  for (let i = 0; msg == null && i < 300; i++) await page.waitForTimeout(50);
+  page.off('dialog', onDialog);
+  assert(msg != null, `${selector}: 묻는 창이 뜨지 않음`);
+  return msg;
+};
+
 const tracksNow = () => page.evaluate(() => window.__smoothie.state.audio.tracks.map((t) => ({ asset: t.asset, start: t.start, volume: t.volume, loop: t.loop })));
 const resetAudio = () => page.evaluate(async () => {
   const { state, touchAudio } = await import('./src/state.js');
@@ -1481,18 +1494,440 @@ await step('씬빌더: 글을 적으면 내레이션(목소리)을 만들어 멈
   await page.click('#scene-tts-open');
   await page.fill('#tts-text', '안녕하세요.');
   // 내려받지 않겠다고 하면 아무 일도 하지 않는다
-  let asked = page.waitForEvent('dialog');
-  await page.click('#tts-make');
-  await (await asked).dismiss();
+  await clickAsk('#tts-make', false);
   await page.waitForFunction(() => !document.querySelector('#tts-make').disabled);
   const quiet = await page.evaluate(() => ({ status: document.querySelector('#tts-status').textContent, toast: [...document.querySelectorAll('.toast')].some((t) => /목소리를 만들지 못했습니다/.test(t.textContent)) }));
   assert(quiet.status === '' && !quiet.toast, '내려받지 않겠다고 했는데 무언가 진행됨: ' + JSON.stringify(quiet));
-  asked = page.waitForEvent('dialog');
-  await page.click('#tts-make');
-  await (await asked).accept();
+  await clickAsk('#tts-make');
   await waitToast(/목소리를 만들지 못했습니다: 인터넷에서 목소리 모델을 받아 오지 못했습니다/, 60000);
   await page.waitForFunction(() => !document.querySelector('#tts-make').disabled && document.querySelector('#tts-cancel').hidden);
   assert(/인터넷에서 목소리 모델을 받아 오지 못했습니다/.test(await page.textContent('#tts-status')) && (await tracksNow()).length === 0, '모델을 못 받았을 때 안내가 남지 않거나 소리가 얹힘');
+});
+
+// ── 자막
+// 자막이 화면 어디에 찍혔는지: 자막을 켠 화면과 끈 화면에서 흰 점의 수를 위·가운데·아래 띠별로 세어 그 차이를 돌려준다.
+const captionInk = (t) => page.evaluate(async (t) => {
+  const { state } = await import('./src/state.js');
+  const st = window.__smoothie.stage;
+  st.pause();
+  st.seek(t);
+  const count = () => {
+    st.draw();
+    const W = st.canvas.width, H = st.canvas.height;
+    const c = new OffscreenCanvas(W, H);
+    const x = c.getContext('2d');
+    x.drawImage(st.canvas, 0, 0);
+    const d = x.getImageData(0, 0, W, H).data;
+    const bands = [0, 0, 0];
+    for (let y = 0; y < H; y++) for (let i = y * W * 4, e = i + W * 4; i < e; i += 4) if (d[i] > 225 && d[i + 1] > 225 && d[i + 2] > 225) bands[Math.min(2, Math.floor((y / H) * 3))]++;
+    return bands;
+  };
+  const was = state.captions.on;
+  state.captions.on = true;
+  const on = count();
+  state.captions.on = false;
+  const off = count();
+  state.captions.on = was;
+  st.draw();
+  return on.map((v, i) => v - off[i]);
+}, t);
+const captionsNow = () => page.evaluate(async () => {
+  const { state } = await import('./src/state.js');
+  const { layout } = await import('./src/video/timeline.js');
+  const { placeCaptions } = await import('./src/video/captions.js');
+  const r2 = (n) => Math.round(n * 100) / 100;
+  return placeCaptions(state.captions.items, layout(state.shots).items).map((p) => ({ text: p.cap.text, start: r2(p.start), end: r2(p.end), shot: p.cap.shot || null }));
+});
+const resetCaptions = () => page.evaluate(async () => {
+  const { state, touchCaptions } = await import('./src/state.js');
+  Object.assign(state.captions, { on: true, size: 'm', pos: 'bottom', look: 'outline' });
+  state.captions.items.length = 0;
+  touchCaptions();
+});
+
+await step('씬빌더: 자막을 넣으면 미리보기와 내보낸 영상에 글자가 찍히고, 샷에 묶인 자막은 샷을 따라간다', async () => {
+  // 줄 나누기·자리 잡기·SRT (화면 없이 볼 수 있는 부분)
+  const pure = await page.evaluate(async () => {
+    const c = await import('./src/video/captions.js');
+    const measure = (s) => s.length * 10;
+    const text = '오늘은 날씨가 정말 좋아서 우리 모두 다 함께 공원으로 산책을 나갔어요 정말';
+    const greedy = c.wrapText(measure, text, 200);
+    const even = c.balancedLines(measure, text, 200);
+    const items = [{ shot: { id: 'a' }, start: 0 }, { shot: { id: 'b' }, start: 4 }];
+    const placed = c.placeCaptions([{ text: '둘', start: 1, end: 2, shot: 'b' }, { text: '하나', start: 0.5, end: 3 }, { text: '없음', start: 0, end: 1, shot: 'zz' }], items);
+    const at = (t) => c.captionAt(placed, t);
+    return {
+      greedy, even, long: c.wrapText(measure, '가'.repeat(45), 200).map((l) => l.length),
+      placed: placed.map((p) => [p.cap.text, p.start, p.end]),
+      texts: [at(0.4)?.text ?? null, at(1)?.text ?? null, at(3.5)?.text ?? null, at(5.5)?.text ?? null],
+      alpha: [at(0.5).alpha, at(1.5).alpha, at(2.99).alpha].map((a) => Math.round(a * 100) / 100),
+      srt: c.toSrt(placed),
+    };
+  });
+  const widths = (lines) => lines.map((l) => l.length);
+  assert(pure.greedy.length === pure.even.length && pure.even.every((l) => l.length <= 20) && pure.even.join(' ') === pure.greedy.join(' '), '줄 나누기가 글을 바꾸거나 폭을 넘음: ' + JSON.stringify(pure.even));
+  assert(Math.max(...widths(pure.even)) - Math.min(...widths(pure.even)) < Math.max(...widths(pure.greedy)) - Math.min(...widths(pure.greedy)), `줄 길이를 고르게 맞추지 않음: ${widths(pure.greedy)} → ${widths(pure.even)}`);
+  assert(pure.long.join() === '20,20,5', '긴 낱말을 글자 사이에서 자르지 않음: ' + pure.long);
+  assert(JSON.stringify(pure.placed) === '[["하나",0.5,3],["둘",5,6]]', '자막 자리(샷에 묶인 것 포함)가 예상과 다름: ' + JSON.stringify(pure.placed));
+  assert(JSON.stringify(pure.texts) === '[null,"하나",null,"둘"]' && pure.alpha[0] < 0.3 && pure.alpha[1] === 1 && pure.alpha[2] < 0.3, '그 시각에 보일 자막이 예상과 다름: ' + JSON.stringify([pure.texts, pure.alpha]));
+  assert(pure.srt === '1\n00:00:00,500 --> 00:00:03,000\n하나\n\n2\n00:00:05,000 --> 00:00:06,000\n둘\n', 'SRT 글이 예상과 다름: ' + JSON.stringify(pure.srt));
+
+  // 2초짜리 그림 샷 둘을 깔고, 0.5초에 멈춘 자리에 자막을 넣는다
+  await resetAudio();
+  await resetCaptions();
+  await page.evaluate(async ([a, b]) => {
+    const { state, touchShots } = await import('./src/state.js');
+    const { newShot } = await import('./src/video/timeline.js');
+    state.shots = [newShot({ srcA: a, cameras: ['static'], duration: 2 }), newShot({ srcA: b, cameras: ['static'], duration: 2 })];
+    touchShots();
+  }, [imgA, imgB]);
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForFunction(() => Math.abs(window.__smoothie.stage.total() - 4) < 0.05);
+  await page.evaluate(() => window.__smoothie.stage.refresh());
+  await page.evaluate(() => window.__smoothie.stage.seek(0.5));
+  await page.click('#caption-add');
+  await page.waitForSelector('#caption-list .cap-row');
+  const empty = await captionInk(1);
+  assert(empty.every((v) => Math.abs(v) < 20), '글이 없는 자막인데 화면이 달라짐: ' + empty);
+  await setField('#caption-list .cap-row [data-field="text"]', '오늘 날씨 진짜 좋다');
+  let caps = await captionsNow();
+  assert(caps.length === 1 && caps[0].start === 0.5 && caps[0].end === 3 && caps[0].text === '오늘 날씨 진짜 좋다' && !caps[0].shot, '넣은 자막이 예상과 다름: ' + JSON.stringify(caps));
+  const bottom = await captionInk(1);
+  assert(bottom[2] > 300 && Math.abs(bottom[0]) < 30, '자막이 화면 아래쪽에 찍히지 않음: ' + bottom);
+  const gone = await captionInk(3.5);
+  assert(gone.every((v) => Math.abs(v) < 20), '자막이 끝난 뒤에도 보임: ' + gone);
+  // 자리·크기·모양
+  await page.selectOption('#caption-pos', 'top');
+  const top = await captionInk(1);
+  assert(top[0] > 300 && Math.abs(top[2]) < 30, '「위」를 골랐는데 자막이 위로 가지 않음: ' + top);
+  await page.selectOption('#caption-pos', 'bottom');
+  await page.selectOption('#caption-size', 'l');
+  const big = await captionInk(1);
+  assert(big[2] > bottom[2] * 1.3, `「크게」가 더 크지 않음: ${bottom[2]} → ${big[2]}`);
+  await page.selectOption('#caption-size', 'm');
+  await page.selectOption('#caption-look', 'pop');
+  const yellow = await captionInk(1);
+  assert(Math.abs(yellow[2]) < bottom[2] * 0.3, `「노란 글자」인데 흰 글자가 찍힘: ${yellow[2]}`);
+  await page.selectOption('#caption-look', 'outline');
+  // 「자막 보이기」를 끄면 지우지 않고 숨긴다
+  await page.uncheck('#caption-on');
+  const hidden = await page.evaluate(() => ({ at: window.__smoothie.stage.captionAt(1), items: window.__smoothie.state.captions.items.length }));
+  assert(hidden.at === null && hidden.items === 1, '자막을 껐는데 보이거나 지워짐: ' + JSON.stringify(hidden));
+  await page.check('#caption-on');
+
+  // 샷에 묶인 자막: 둘째 샷이 시작하고 0.2초 뒤에 나온다. 샷을 앞으로 옮기면 함께 옮겨지고, 샷을 지우면 함께 지워진다
+  await page.evaluate(async () => {
+    const { state, touchCaptions } = await import('./src/state.js');
+    const { newCaption } = await import('./src/video/timeline.js');
+    state.captions.items.push(newCaption('둘째 샷 자막', 0.2, 1.5, { shot: state.shots[1].id }));
+    touchCaptions();
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#caption-list .cap-row').length === 2);
+  caps = await captionsNow();
+  const tied = () => page.evaluate(() => { const r = document.querySelector('#caption-list .cap-row[data-shot]:not([data-shot=""])'); return r && { chip: r.querySelector('.anchor-chip')?.textContent, start: r.querySelector('[data-field="start"]').value, end: r.querySelector('[data-field="end"]').value }; });
+  assert(caps[1].text === '둘째 샷 자막' && caps[1].start === 2.2 && caps[1].end === 3.5 && JSON.stringify(await tied()) === '{"chip":"샷 2","start":"2.2","end":"3.5"}', '샷에 묶인 자막의 자리가 예상과 다름: ' + JSON.stringify([caps, await tied()]));
+  await page.click('#shot-strip .shot-card:nth-child(2) .shot-btns button[aria-label="앞으로 이동"]');
+  await page.waitForFunction(() => document.querySelector('#caption-list .cap-row .anchor-chip')?.textContent === '샷 1');
+  caps = await captionsNow();
+  assert(caps[0].text === '둘째 샷 자막' && caps[0].start === 0.2 && caps[0].end === 1.5 && caps[1].start === 0.5, '샷을 옮겼는데 묶인 자막이 따라가지 않음: ' + JSON.stringify(caps));
+  assert((await page.evaluate(() => window.__smoothie.stage.captionAt(0.3)?.text)) === '둘째 샷 자막', '옮긴 자리에 자막이 보이지 않음');
+  // 시작을 고치면(화면에는 타임라인 시각) 길이는 그대로 두고 통째로 옮긴다
+  await setField('#caption-list .cap-row[data-shot]:not([data-shot=""]) [data-field="start"]', 1);
+  caps = await captionsNow();
+  const moved = caps.find((c) => c.shot);
+  assert(moved.start === 1 && moved.end === 2.3, '자막 시작을 고쳤을 때 자리가 예상과 다름: ' + JSON.stringify(moved));
+  await page.click('#shot-strip .shot-card:nth-child(1) .shot-btns button[aria-label="삭제"]');
+  await page.waitForFunction(() => document.querySelectorAll('#caption-list .cap-row').length === 1 && document.querySelectorAll('#shot-strip .shot-card').length === 1);
+  caps = await captionsNow();
+  assert(caps.length === 1 && caps[0].text === '오늘 날씨 진짜 좋다', '샷을 지웠는데 묶인 자막이 남음: ' + JSON.stringify(caps));
+
+  // 자막 파일(SRT)
+  const [srtDl] = await Promise.all([page.waitForEvent('download', { timeout: 20000 }), page.click('#caption-srt')]);
+  const srtFile = path.join(TMP, 'captions.srt');
+  await srtDl.saveAs(srtFile);
+  assert(srtDl.suggestedFilename() === 'smoothie-captions.srt' && fs.readFileSync(srtFile, 'utf8') === '1\n00:00:00,500 --> 00:00:03,000\n오늘 날씨 진짜 좋다\n', 'SRT 파일이 예상과 다름: ' + JSON.stringify([srtDl.suggestedFilename(), fs.readFileSync(srtFile, 'utf8')]));
+
+  // 내보낸 영상에도 찍힌다: 자막이 없는 0.2초 장면과 있는 1.2초 장면의 아래쪽 띠를 견준다
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 180000 }), page.click('#scene-export')]);
+  const file = path.join(TMP, 'cap-' + dl.suggestedFilename());
+  await dl.saveAs(file);
+  assert(magic(file) !== 'unknown', '내보낸 파일이 올바르지 않음');
+  const out = await page.evaluate(async (times) => {
+    const a = (await (await import('./src/lib/assets.js')).listAssets()).find((x) => x.kind === 'video');
+    const v = document.createElement('video');
+    v.muted = true;
+    v.src = URL.createObjectURL(a.blob);
+    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('내보낸 영상을 읽지 못함')); });
+    const white = [];
+    for (const t of times) {
+      await new Promise((res) => { v.onseeked = res; v.currentTime = t; });
+      const W = v.videoWidth, H = v.videoHeight;
+      const c = new OffscreenCanvas(W, H);
+      const x = c.getContext('2d');
+      x.drawImage(v, 0, 0);
+      const d = x.getImageData(0, Math.floor(H * 2 / 3), W, H - Math.floor(H * 2 / 3)).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 205 && d[i + 1] > 205 && d[i + 2] > 205) n++;
+      white.push(n);
+    }
+    URL.revokeObjectURL(v.src);
+    return { white, meta: a.meta };
+  }, [0.2, 1.2]);
+  assert(out.white[1] - out.white[0] > 300 && out.meta.captions === 1, `내보낸 영상에 자막이 찍히지 않음: 흰 점 ${out.white} · ${JSON.stringify(out.meta)}`);
+  // 새로 고쳐도 남도록 저장된다
+  await page.waitForTimeout(400);
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:project:v1')).captions);
+  assert(saved.items.length === 1 && saved.items[0].text === '오늘 날씨 진짜 좋다' && saved.on === true && saved.pos === 'bottom', '자막이 저장되지 않음: ' + JSON.stringify(saved));
+  await page.click('#caption-list .cap-row [data-act="remove"]');
+  await page.waitForFunction(() => !document.querySelector('#caption-list .cap-row'));
+  await resetCaptions();
+  await resetShots();
+});
+
+// ── 대본
+// 대본 점검용 가짜 목소리 워커: 길이는 글자 수에 따라(0.6초 + 글자당 0.08초), 높이는 목소리에 따라(여자 660Hz, 남자 330Hz) 다르게 돌려준다.
+// → 누가 언제 말하는지를 섞은 소리에서 음 높이로 가려볼 수 있다. '천천히'가 든 글은 끝나지 않는다(멈추기 점검용).
+const MOCK_TTS_SCRIPT = `
+const bc = new BroadcastChannel('tts-mock');
+let pending = null;
+self.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === 'cached') return self.postMessage({ type: 'cached', id: m.id, cached: false });
+  if (m.type === 'cancel') {
+    if (pending && pending.id === m.id) { clearTimeout(pending.timer); pending = null; self.postMessage({ type: 'error', id: m.id, name: 'AbortError', message: '취소했습니다' }); }
+    return;
+  }
+  if (m.type !== 'synth') return;
+  bc.postMessage({ text: m.text, voice: m.voice, speed: m.speed });
+  const sr = 44100;
+  const pcm = new Float32Array(Math.round(sr * (0.6 + 0.08 * m.text.length)));
+  const hz = m.voice[0] === 'F' ? 660 : 330;
+  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.sin((2 * Math.PI * hz * i) / sr) * 0.4;
+  self.postMessage({ type: 'progress', id: m.id, done: 4, total: 8, chunk: 1, chunks: 1 });
+  pending = { id: m.id, timer: setTimeout(() => { pending = null; self.postMessage({ type: 'result', id: m.id, pcm, sampleRate: sr, chunks: 1 }, [pcm.buffer]); }, m.text.includes('천천히') ? 120000 : 60) };
+};`;
+const CHAR_KEY = 'smoothie:characters:v1';
+// 씬빌더에 올라간 것: 샷, 소리(타임라인 시각·묶인 샷 번호·읽은 목소리), 자막
+const sceneNow = () => page.evaluate(async () => {
+  const { state } = await import('./src/state.js');
+  const { layout, anchorOf } = await import('./src/video/timeline.js');
+  const { getAsset } = await import('./src/lib/assets.js');
+  const r2 = (n) => Math.round(n * 100) / 100;
+  const { items, total } = layout(state.shots);
+  const no = (x) => (x.shot ? items.findIndex((it) => it.shot.id === x.shot) + 1 : 0);
+  const tracks = [];
+  for (const t of state.audio.tracks) {
+    const a = await getAsset(t.asset);
+    tracks.push({ at: r2((anchorOf(t, items) ?? NaN) + t.start), shot: no(t), voice: a?.meta.voice, text: a?.meta.text, secs: r2(a?.meta.duration || 0), volume: t.volume });
+  }
+  tracks.sort((a, b) => a.at - b.at);
+  const caps = state.captions.items.map((c) => ({ text: c.text, at: r2((anchorOf(c, items) ?? NaN) + c.start), end: r2((anchorOf(c, items) ?? NaN) + c.end), shot: no(c) })).sort((a, b) => a.at - b.at);
+  return { total: r2(total), shots: state.shots.map((s) => ({ kind: s.kind, secs: r2(s.duration), cam: s.cameras.join('+'), trans: s.transition })), tracks, caps };
+});
+const scriptStatus = (re, timeout = 60000) => page.waitForFunction((src) => new RegExp(src).test(document.querySelector('#script-status').textContent), re.source, { timeout });
+// 「한 편 만들기」를 누른다. 목소리 모델을 받아도 되는지 물으면 그러라고 답한다
+const makeEpisode = () => clickAsk('#script-make');
+
+await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 만들어 씬빌더에 올리고, 멈춘 자리에서 이어 만든다 (모의 서버·가짜 목소리)', async () => {
+  // 대본 읽기 (화면 없이 볼 수 있는 부분)
+  const pure = await page.evaluate(async () => {
+    const s = await import('./src/lib/script.js');
+    const chars = [{ id: 'c1', name: '몽이' }, { id: 'c2', name: '달이' }];
+    const long = '첫 문장은 조금 길게 적어서 마흔여덟 자를 넘기려고 합니다. 둘째 문장도 이어서 적어 둡니다! 셋째?';
+    const p = s.parseScript(['먼저 한마디.', '# 1. 공원 벤치에 @몽이가 앉아 있다', '@몽이: (웃으며) 오늘 날씨 좋다!', '달이: 그러게.', '// 메모는 읽지 않는다', '(쉼 1.5)', '@없는애: 나도 끼워 줘.', '참고: 이 줄은 내레이션이다.', '#', '장면: 밤하늘', '(2초 쉼)', long].join('\n'), chars);
+    const brief = (l) => (l.kind === 'pause' ? ['쉼', l.seconds] : [l.who?.name || '', l.text]);
+    const one = s.parseScript('@몽이: @달이야 안녕', chars).scenes[0].lines[0];
+    return {
+      scenes: p.scenes.map((sc) => ({ prompt: sc.prompt, row: sc.row, lines: sc.lines.map(brief) })), notes: p.notes, says: p.says, pictures: p.pictures, error: p.error,
+      one: [one.who.name, one.text, one.caption],
+      empty: s.parseScript('  \n// 메모만', chars).error,
+      many: s.parseScript(Array.from({ length: 121 }, (_, i) => `${i}번 줄.`).join('\n'), chars).error,
+      rest: s.remainingScript('# 하나\n가\n\n# 둘\n나', 3),
+      noScene: s.parseScript('그냥 말.\n(쉼)\n몽이: 응.', chars).scenes.map((sc) => [sc.prompt, sc.lines.map(brief)]),
+    };
+  });
+  assert(JSON.stringify(pure.scenes[0]) === JSON.stringify({ prompt: '공원 벤치에 @몽이가 앉아 있다', row: 0, lines: [['', '먼저 한마디.'], ['몽이', '오늘 날씨 좋다!'], ['달이', '그러게.'], ['쉼', 1.5], ['', '나도 끼워 줘.'], ['', '참고: 이 줄은 내레이션이다.']] }), '첫 장면을 읽은 결과가 예상과 다름: ' + JSON.stringify(pure.scenes[0]));
+  assert(JSON.stringify(pure.scenes[1]) === JSON.stringify({ prompt: '밤하늘', row: 9, lines: [['쉼', 2], ['', '첫 문장은 조금 길게 적어서 마흔여덟 자를 넘기려고 합니다.'], ['', '둘째 문장도 이어서 적어 둡니다! 셋째?']] }), '둘째 장면(긴 줄 나누기 포함)을 읽은 결과가 예상과 다름: ' + JSON.stringify(pure.scenes[1]));
+  assert(pure.scenes.length === 2 && pure.says === 7 && pure.pictures === 2 && pure.error === '' && pure.notes.length === 3 && /없는애/.test(pure.notes.join()) && /9번째 줄/.test(pure.notes.join()), '대본을 읽고 알려 주는 말이 예상과 다름: ' + JSON.stringify([pure.says, pure.pictures, pure.error, pure.notes]));
+  assert(pure.one.join('|') === '몽이|@달이야 안녕|달이야 안녕' && /대본을 적어 주세요/.test(pure.empty) && /121줄/.test(pure.many) && pure.rest === '# 둘\n나', '대본 읽기의 나머지 규칙이 예상과 다름: ' + JSON.stringify([pure.one, pure.empty, pure.many, pure.rest]));
+  assert(JSON.stringify(pure.noScene) === '[[null,[["","그냥 말."],["쉼",1],["몽이","응."]]]]', '장면 줄 없는 대본을 읽은 결과가 예상과 다름: ' + JSON.stringify(pure.noScene));
+
+  // 가짜 목소리 워커와 모의 그림 서버를 끼우고 새로 연다. 캐릭터·엔진·화면비는 끝나면 되돌린다
+  const png = Buffer.from(await page.evaluate(async () => {
+    const c = new OffscreenCanvas(360, 640);
+    const x = c.getContext('2d');
+    x.fillStyle = '#285078'; x.fillRect(0, 0, 360, 640);
+    x.fillStyle = '#e0a040'; x.fillRect(100, 220, 160, 200);
+    return Array.from(new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer()));
+  }));
+  const box = { urls: [], failAt: 0 };
+  const scriptCloud = (route) => {
+    box.urls.push(route.request().url());
+    const cors = { 'access-control-allow-origin': '*' };
+    if (box.urls.length === box.failAt) return route.fulfill({ status: 400, headers: { ...cors, 'content-type': 'application/json' }, body: '{"error":"bad"}' });
+    return route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'image/png' }, body: png });
+  };
+  const promptOf = (u) => decodeURIComponent(new URL(u).pathname).replace(/^\/prompt\//, '');
+  const before = await page.evaluate(async (key) => {
+    const { state } = await import('./src/state.js');
+    return { chars: localStorage.getItem(key), engine: state.engine, aspect: state.output.aspect };
+  }, CHAR_KEY);
+  await page.route(CLOUD_URL, scriptCloud);
+  await page.route(TTS_WORKER, (r) => r.fulfill({ contentType: 'text/javascript', body: MOCK_TTS_SCRIPT }));
+  await page.evaluate((key) => { localStorage.removeItem(key); localStorage.removeItem('smoothie:script:v1'); }, CHAR_KEY);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.state);
+  await mockTranslator();
+  await resetAudio();
+  await resetCaptions();
+  await resetShots();
+  await page.evaluate(async () => {
+    const { saveCharacter } = await import('./src/lib/characters.js');
+    await saveCharacter({ name: '몽이', desc: '주황색 아기 여우', descEn: 'an orange baby fox', voice: 'M2' });
+    await saveCharacter({ name: '달이', desc: '검은 고양이', descEn: 'a black cat' }); // 목소리를 정하지 않은 캐릭터
+    const { state, saveState } = await import('./src/state.js');
+    state.engine = 'cloud';
+    saveState();
+    window.__ttsJobs = [];
+    window.__ttsBc = new BroadcastChannel('tts-mock');
+    window.__ttsBc.onmessage = (e) => window.__ttsJobs.push(e.data);
+  });
+  const jobs = () => page.evaluate(() => window.__ttsJobs.splice(0));
+
+  // 대본 탭: 비어 있을 때의 안내 → 예시 넣기 → 내 대본
+  await page.click('.tabs button[data-tab=script]');
+  await page.waitForSelector('#script-outline .empty');
+  await page.click('#script-example-empty');
+  await page.waitForFunction(() => document.querySelectorAll('#script-outline .script-scene').length === 2);
+  const example = await page.inputValue('#script-text');
+  assert(example.includes('@몽이:') && example.includes('@달이:') && example.startsWith('# '), '예시 대본이 보관함의 캐릭터로 쓰이지 않음: ' + example.slice(0, 80));
+  await page.selectOption('#script-aspect', '9:16');
+  await page.fill('#script-text', ['# 공원 벤치에 @몽이와 @달이가 앉아 있다', '@몽이: 오늘 날씨 좋다!', '@달이: 그러게.', '(쉼 0.5)', '둘은 가게로 갔어요.', '', '# 가게 앞에서 @몽이가 웃는다', '@몽이: 딸기 맛이 최고야.'].join('\n'));
+  await page.waitForFunction(() => /장면 2개 · 말 4줄/.test(document.querySelector('#script-summary').textContent));
+  const preview = await page.evaluate(() => [...document.querySelectorAll('#script-outline .script-line:not(.script-pause)')].map((l) => `${l.dataset.who || '내레이션'}/${l.dataset.voice}`));
+  assert(preview.join() === '몽이/M2,달이/F2,내레이션/F1,몽이/M2', '미리 읽어 보기의 목소리가 예상과 다름: ' + preview);
+
+  // 한 편 만들기: 장면마다 그림 → 줄마다 목소리 → 샷·소리·자막이 한꺼번에 올라간다
+  const asked = await makeEpisode();
+  assert(/약 400MB/.test(asked), '목소리 모델을 받기 전에 묻지 않음: ' + asked);
+  await scriptStatus(/한 편을 씬빌더에 올렸습니다 — 장면 2개/);
+  assert(box.urls.length === 2, `그림을 그린 횟수가 예상과 다름: ${box.urls.length}`);
+  const u = new URL(box.urls[0]);
+  assert(u.searchParams.get('width') === '720' && u.searchParams.get('height') === '1280', '장면 그림이 고른 화면비(9:16)로 요청되지 않음: ' + u.search);
+  assert(promptOf(box.urls[0]).includes('an orange baby fox') && promptOf(box.urls[0]).includes('a black cat') && promptOf(box.urls[1]).includes('an orange baby fox') && !promptOf(box.urls[1]).includes('a black cat'), '장면 그림에 그 장면의 캐릭터 생김새가 들어가지 않음: ' + promptOf(box.urls[0]) + ' / ' + promptOf(box.urls[1]));
+  let got = await jobs();
+  assert(got.map((j) => `${j.voice}@${j.speed}:${j.text}`).join(' | ') === 'M2@1.05:오늘 날씨 좋다! | F2@1.05:그러게. | F1@1.05:둘은 가게로 갔어요. | M2@1.05:딸기 맛이 최고야.', '목소리를 만든 순서·목소리가 예상과 다름: ' + JSON.stringify(got));
+  let now = await sceneNow();
+  assert(JSON.stringify(now.shots) === JSON.stringify([{ kind: 'image', secs: 5.82, cam: 'dolly-in', trans: 'cut' }, { kind: 'image', secs: 2.5, cam: 'pan-right', trans: 'cut' }]) && now.total === 8.32, '올라간 샷이 예상과 다름: ' + JSON.stringify(now.shots));
+  assert(now.tracks.map((t) => `${t.at}/${t.shot}/${t.voice}/${t.secs}`).join(' ') === '0.3/1/M2/1.32 1.97/1/F2/0.92 3.74/1/F1/1.48 6.12/2/M2/1.4' && now.tracks.every((t) => t.volume === 1), '목소리가 얹힌 자리가 예상과 다름: ' + JSON.stringify(now.tracks));
+  assert(now.caps.map((c) => `${c.at}-${c.end}/${c.shot}/${c.text}`).join(' ') === '0.3-1.62/1/오늘 날씨 좋다! 1.97-2.89/1/그러게. 3.74-5.22/1/둘은 가게로 갔어요. 6.12-7.52/2/딸기 맛이 최고야.', '자막이 깔린 자리가 예상과 다름: ' + JSON.stringify(now.caps));
+  // 섞은 소리: 남자 목소리(330Hz)와 여자 목소리(660Hz)가 제자리에 있고, 줄 사이는 조용하다
+  let mix = await tones('mix', [[330, 0.5, 1.5], [660, 0.5, 1.5], [660, 2.1, 2.8], [330, 2.1, 2.8], [660, 3.9, 5.1], [330, 6.3, 7.4], [330, 1.7, 1.9], [660, 1.7, 1.9]]);
+  assert(mix.levels[0] > 0.2 && mix.levels[1] < 0.02 && mix.levels[2] > 0.2 && mix.levels[3] < 0.02 && mix.levels[4] > 0.2 && mix.levels[5] > 0.2 && mix.levels[6] < 0.03 && mix.levels[7] < 0.03, '섞은 소리에서 목소리의 자리가 예상과 다름: ' + mix.levels);
+  // 「씬빌더에서 보기」 → 씬빌더가 열리고 미리보기에 자막이 보인다
+  await page.click('#script-open-scene');
+  await page.waitForFunction(() => window.__smoothie.stage.mode === 'scene' && document.querySelectorAll('#shot-strip .shot-card').length === 2 && document.querySelectorAll('#caption-list .cap-row').length === 4 && document.querySelectorAll('#audio-list .audio-row').length === 4);
+  await page.evaluate(() => window.__smoothie.stage.refresh());
+  assert((await captionInk(1))[2] > 100, '대본으로 깐 자막이 미리보기에 보이지 않음');
+  // 장면의 순서를 바꾸면 그 장면의 목소리와 자막이 함께 따라간다
+  await page.click('#shot-strip .shot-card:nth-child(2) .shot-btns button[aria-label="앞으로 이동"]');
+  await page.waitForFunction(() => document.querySelector('#caption-list .cap-row [data-field="text"]').value === '딸기 맛이 최고야.');
+  now = await sceneNow();
+  assert(now.tracks.map((t) => `${t.at}/${t.shot}/${t.voice}`).join(' ') === '0.3/1/M2 2.8/2/M2 4.47/2/F2 6.24/2/F1' && now.caps.map((c) => `${c.at}/${c.text}`).join(' ') === '0.3/딸기 맛이 최고야. 2.8/오늘 날씨 좋다! 4.47/그러게. 6.24/둘은 가게로 갔어요.', '샷을 옮겼는데 목소리·자막이 따라가지 않음: ' + JSON.stringify([now.tracks, now.caps]));
+  mix = await tones('mix', [[660, 4.6, 5.3], [660, 2.1, 2.7], [330, 3, 4]]);
+  assert(mix.levels[0] > 0.2 && mix.levels[1] < 0.02 && mix.levels[2] > 0.2, '샷을 옮긴 뒤 섞은 소리가 예상과 다름: ' + mix.levels);
+  // 장면을 지우면 그 장면의 목소리와 자막도 함께 지워진다
+  await page.click('#shot-strip .shot-card:nth-child(1) .shot-btns button[aria-label="삭제"]');
+  await page.waitForFunction(() => document.querySelectorAll('#caption-list .cap-row').length === 3 && document.querySelectorAll('#audio-list .audio-row').length === 3);
+  now = await sceneNow();
+  assert(now.shots.length === 1 && now.total === 5.82 && now.tracks.length === 3 && now.tracks.every((t) => t.shot === 1), '샷을 지웠는데 묶인 목소리가 남음: ' + JSON.stringify(now));
+
+  // 만들다 멈추면: 끝난 장면은 남기고, 대본 칸에는 남은 부분만 남긴다 → 다시 누르면 이어서 만든다
+  await page.click('.tabs button[data-tab=script]');
+  await page.fill('#script-text', ['# 첫 장면 바다', '바다가 보여요.', '', '# 둘째 장면 산', '산이 보여요.'].join('\n'));
+  await page.waitForFunction(() => /장면 2개 · 말 2줄/.test(document.querySelector('#script-summary').textContent));
+  box.failAt = box.urls.length + 2; // 둘째 장면의 그림에서 서버가 오류를 낸다
+  await makeEpisode();
+  await scriptStatus(/만들다 멈췄습니다: 무료 서버 오류 \(400\).*앞의 장면 1개는 씬빌더에 올려 두었고/);
+  assert((await page.inputValue('#script-text')) === '# 둘째 장면 산\n산이 보여요.' && (await sceneNow()).shots.length === 2 && !(await page.isHidden('#script-open-scene')) && !(await page.isHidden('#script-make')), '멈춘 뒤 남은 대본·올라간 샷이 예상과 다름: ' + JSON.stringify(await page.inputValue('#script-text')));
+  box.failAt = 0;
+  await makeEpisode();
+  await scriptStatus(/한 편을 씬빌더에 올렸습니다 — 장면 1개/);
+  now = await sceneNow();
+  assert(now.shots.length === 3 && now.tracks.length === 5 && now.caps.at(-1).text === '산이 보여요.' && now.caps.at(-1).shot === 3, '이어서 만든 장면이 예상과 다름: ' + JSON.stringify(now));
+  await jobs();
+  // 멈추기: 목소리를 만드는 도중에 멈추면 그 장면은 넣지 않는다
+  await page.fill('#script-text', '# 셋째 장면 들판\n천천히 읽는 줄.');
+  await page.waitForFunction(() => /장면 1개 · 말 1줄/.test(document.querySelector('#script-summary').textContent));
+  await makeEpisode();
+  await scriptStatus(/목소리 1\/1/);
+  assert((await page.evaluate(() => document.querySelector('#script-outline .script-scene').dataset.state)) === 'voice' && (await page.isHidden('#script-make')), '만드는 동안의 화면이 예상과 다름');
+  await page.click('#script-cancel');
+  await scriptStatus(/^멈췄습니다\.$/);
+  assert((await sceneNow()).shots.length === 3 && (await page.inputValue('#script-text')) === '# 셋째 장면 들판\n천천히 읽는 줄.', '멈췄는데 반쪽짜리 장면이 올라갔거나 대본이 바뀜');
+  await jobs(); // 멈춘 줄도 가짜 워커에는 한 번 갔다 — 다음 확인 전에 비운다
+
+  // 장면 줄이 없는 대본: 씬빌더의 샷 위에 얹는다. 샷이 없으면 만들지 않고 알려 준다
+  await resetShots();
+  await page.waitForTimeout(100);
+  assert((await sceneNow()).tracks.length === 0 && (await sceneNow()).caps.length === 0, '샷을 모두 지웠는데 샷에 묶인 목소리·자막이 남음');
+  await page.fill('#script-text', '첫 줄.\n(쉼 1)\n몽이: 둘째 줄.');
+  await page.waitForFunction(() => /장면 줄 없음/.test(document.querySelector('#script-summary').textContent) && !document.querySelector('#script-start-row').hidden);
+  await page.click('#script-make');
+  await scriptStatus(/장면 줄\(# 으로 시작하는 줄\)이 없는 대본은/);
+  assert((await jobs()).length === 0, '샷이 없는데 목소리를 만들기 시작함');
+  await page.evaluate(async (img) => {
+    const { state, touchShots } = await import('./src/state.js');
+    const { newShot } = await import('./src/video/timeline.js');
+    state.shots = [newShot({ srcA: img, cameras: ['static'], duration: 5 })];
+    touchShots();
+  }, imgA);
+  await setField('#script-start', 1);
+  await makeEpisode();
+  await scriptStatus(/말 2줄을 씬빌더의 샷 위에 얹었습니다/);
+  now = await sceneNow();
+  assert(now.shots.length === 1 && now.tracks.map((t) => `${t.at}/${t.shot}/${t.voice}`).join(' ') === '1/0/F1 3.27/0/M2' && now.caps.map((c) => `${c.at}-${c.end}/${c.shot}/${c.text}`).join(' ') === '1-1.92/0/첫 줄. 3.27-4.27/0/둘째 줄.', '장면 줄 없는 대본을 얹은 자리가 예상과 다름: ' + JSON.stringify(now));
+
+  // 캐릭터 탭: 목소리를 고르고 들어 본다. 고른 목소리가 저장되고 카드에 보인다
+  await page.click('.tabs button[data-tab=character]');
+  await page.click('#char-list .char-card[data-name="몽이"] [data-act="edit"]');
+  assert((await page.inputValue('#char-voice')) === 'M2', '저장해 둔 목소리가 고치기 화면에 보이지 않음');
+  await page.selectOption('#char-voice', 'F4');
+  await page.selectOption('#char-speed', '1.25');
+  await jobs();
+  await clickAsk('#char-voice-test');
+  await page.waitForFunction(() => /여자 4/.test(document.querySelector('#char-voice-status').textContent));
+  got = await jobs();
+  assert(got.length === 1 && got[0].voice === 'F4' && got[0].speed === 1.25 && got[0].text === '안녕, 나는 몽이! 만나서 반가워.', '들어 보기가 고른 목소리로 만들지 않음: ' + JSON.stringify(got));
+  await page.click('#char-save');
+  await waitToast(/캐릭터 「몽이」을\(를\) 저장했습니다/);
+  const voices = await page.evaluate(async () => {
+    const { listCharacters, voiceOf } = await import('./src/lib/characters.js');
+    return { saved: listCharacters().map((c) => [c.name, c.voice, c.speed, voiceOf(c).voice, voiceOf(c).auto]), cards: [...document.querySelectorAll('#char-list .char-card .char-voice')].map((p) => p.textContent) };
+  });
+  assert(JSON.stringify(voices.saved) === '[["몽이","F4",1.25,"F4",false],["달이","",0,"F2",true]]' && voices.cards.join('|') === '🔊 여자 4|🔊 여자 2 (자동)', '캐릭터 목소리가 저장되지 않거나 카드에 보이지 않음: ' + JSON.stringify(voices));
+
+  // 뒷정리: 가짜 워커·모의 서버를 빼고, 캐릭터·엔진·화면비를 되돌린 뒤 새로 연다
+  await resetAudio();
+  await resetCaptions();
+  await resetShots();
+  await page.unroute(TTS_WORKER);
+  await page.unroute(CLOUD_URL, scriptCloud);
+  await page.evaluate(async ({ before, key }) => {
+    const { state, touchOutput } = await import('./src/state.js');
+    state.engine = before.engine;
+    state.output.aspect = before.aspect;
+    touchOutput();
+    window.__ttsBc?.close();
+    await new Promise((r) => setTimeout(r, 400)); // 저장이 끝난 뒤에 캐릭터를 되돌린다
+    if (before.chars == null) localStorage.removeItem(key); else localStorage.setItem(key, before.chars);
+    localStorage.removeItem('smoothie:script:v1');
+  }, { before, key: CHAR_KEY });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForFunction(() => window.__smoothie?.state);
+  await mockTranslator();
+  await page.click('.tabs button[data-tab=scene]');
+  await page.waitForFunction(() => window.__smoothie.stage.mode === 'scene');
 });
 
 // 그리는 횟수 칸은 접혀 있는 「고급 설정」 안에 있어서, 펼치지 않고 값만 넣는다
@@ -1919,11 +2354,8 @@ if (ONLINE) {
     await page.selectOption('#tts-speed', '1.05');
     await page.selectOption('#tts-lang', 'auto');
     const t0 = Date.now();
-    const asked = page.waitForEvent('dialog');
-    await page.click('#tts-make');
-    const dialog = await asked;
-    assert(/약 400MB/.test(dialog.message()), '처음 내려받기 전에 크기를 알리지 않음: ' + dialog.message());
-    await dialog.accept();
+    const askedSize = await clickAsk('#tts-make');
+    assert(/약 400MB/.test(askedSize), '처음 내려받기 전에 크기를 알리지 않음: ' + askedSize);
     await waitToast(/내레이션\(0:0\d\.\d\)을 만들어 0:01\.0 자리에 얹었습니다/, 900000);
     const took = Math.round((Date.now() - t0) / 1000);
     const r = await page.evaluate(async () => {
@@ -1966,6 +2398,55 @@ if (ONLINE) {
     // 짧은 대사는 말할 시간이 모자라면 뒷말이 빠진다("네, 좋아요." → "네", 0.34초). 온전하면 0.8초쯤이다 — 귀 대신 길이로 본다
     assert(again.secs[1] > 0.6 && again.fast > 0.6, `짧은 대사의 뒷말이 빠진 것으로 보임 (보통 ${again.secs[1].toFixed(2)}초, 빠르게 ${again.fast.toFixed(2)}초)`);
     await resetAudio();
+    await resetShots();
+  });
+
+  await step('[온라인] 대본: 진짜 목소리 모델이 캐릭터마다 다른 목소리로 읽고, 자막이 말소리와 맞는다', async () => {
+    await resetAudio();
+    await resetCaptions();
+    // 12초짜리 그림 샷 하나 위에, 목소리가 다른 캐릭터 둘과 내레이션이 차례로 말하는 대본을 얹는다
+    await page.evaluate(async (img) => {
+      const { state, touchShots } = await import('./src/state.js');
+      const { newShot } = await import('./src/video/timeline.js');
+      const { saveCharacter, listCharacters, removeCharacter } = await import('./src/lib/characters.js');
+      for (const c of listCharacters().filter((x) => ['온몽', '온달'].includes(x.name))) removeCharacter(c.id);
+      await saveCharacter({ name: '온몽', desc: 'an orange baby fox', descEn: 'an orange baby fox', voice: 'M2' });
+      await saveCharacter({ name: '온달', desc: 'a black cat', descEn: 'a black cat', voice: 'F2' });
+      state.shots = [newShot({ srcA: img, cameras: ['dolly-in'], duration: 12 })];
+      touchShots();
+    }, imgA);
+    await page.click('.tabs button[data-tab=script]');
+    await page.fill('#script-text', '@온몽: 오늘 날씨 진짜 좋다!\n@온달: 그러게, 우리 산책 갈까?\n둘은 공원으로 걸어갔어요.');
+    await page.waitForFunction(() => /말 3줄/.test(document.querySelector('#script-summary').textContent));
+    await page.selectOption('#script-voice', 'F5');
+    const accept = (d) => d.accept(); // 목소리 모델을 아직 받지 않았으면 받아도 되는지 묻는다
+    page.on('dialog', accept);
+    const t0 = Date.now();
+    await page.click('#script-make');
+    await scriptStatus(/말 3줄을 씬빌더의 샷 위에 얹었습니다|멈췄습니다/, 400000);
+    page.off('dialog', accept);
+    const now = await sceneNow();
+    assert(/얹었습니다/.test(await page.textContent('#script-status')), '대본을 만들다 멈춤: ' + (await page.textContent('#script-status')));
+    console.log(`    → ${now.tracks.map((t) => `${t.voice} ${t.secs}초 @${t.at}`).join(' · ')} · 만드는 데 ${Math.round((Date.now() - t0) / 1000)}초`);
+    assert(now.tracks.map((t) => t.voice).join() === 'M2,F2,F5' && now.tracks.every((t) => t.secs > 0.6 && t.secs < 6), '목소리·길이가 예상과 다름: ' + JSON.stringify(now.tracks));
+    assert(now.caps.length === 3 && now.caps.every((c, i) => Math.abs(c.at - now.tracks[i].at) < 0.011 && Math.abs(c.end - c.at - now.tracks[i].secs) < 0.03), '자막의 시작·길이가 말소리와 맞지 않음: ' + JSON.stringify([now.caps, now.tracks]));
+    assert(now.tracks.every((t, i) => i === 0 || Math.abs(t.at - (now.tracks[i - 1].at + now.tracks[i - 1].secs + 0.35)) < 0.03), '줄 사이 쉼이 예상과 다름: ' + JSON.stringify(now.tracks));
+    // 섞은 소리: 자막이 떠 있는 동안에는 말소리가 있고, 줄 사이는 조용하다
+    const rms = await page.evaluate(async (wins) => {
+      const { state } = await import('./src/state.js');
+      const buf = await (await import('./src/video/audio.js')).renderMix(state.shots, state.audio.tracks);
+      const d = buf.getChannelData(0);
+      return wins.map(([t0, t1]) => { let s = 0; const a = Math.floor(t0 * buf.sampleRate), b = Math.floor(t1 * buf.sampleRate); for (let i = a; i < b; i++) s += d[i] * d[i]; return Math.sqrt(s / Math.max(1, b - a)); });
+    }, [...now.caps.map((c) => [c.at + 0.1, c.end - 0.1]), ...now.caps.slice(0, -1).map((c, i) => [c.end + 0.1, now.caps[i + 1].at - 0.1])]);
+    console.log(`    → 말하는 동안 소리 세기 ${rms.slice(0, 3).map((v) => v.toFixed(3)).join(' / ')} · 줄 사이 ${rms.slice(3).map((v) => v.toFixed(4)).join(' / ')}`);
+    assert(rms.slice(0, 3).every((v) => v > 0.01) && rms.slice(3).every((v) => v < 0.004), '말소리가 자막 구간에 없거나 줄 사이가 조용하지 않음: ' + rms);
+    await page.evaluate(async () => {
+      const { listCharacters, removeCharacter } = await import('./src/lib/characters.js');
+      for (const c of listCharacters().filter((x) => ['온몽', '온달'].includes(x.name))) removeCharacter(c.id);
+      localStorage.removeItem('smoothie:script:v1');
+    });
+    await resetAudio();
+    await resetCaptions();
     await resetShots();
   });
 }

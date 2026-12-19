@@ -8,10 +8,11 @@ import { initVideoTab } from './ui/video-tab.js';
 import { initAiTab } from './ui/ai-tab.js';
 import { initCharacterTab } from './ui/character-tab.js';
 import { initSceneTab } from './ui/scene-tab.js';
+import { initScriptTab } from './ui/script-tab.js';
 import { initGalleryTab } from './ui/gallery-tab.js';
 
-export const VERSION = '0.8.0';
-const TABS = ['image', 'character', 'video', 'ai', 'scene', 'gallery'];
+export const VERSION = '0.9.0';
+const TABS = ['image', 'character', 'script', 'video', 'ai', 'scene', 'gallery'];
 
 loadState();
 
@@ -20,6 +21,7 @@ const video = initVideoTab($('#tab-video'));
 const ai = initAiTab($('#tab-ai'));
 const character = initCharacterTab($('#tab-character'));
 const scene = initSceneTab($('#tab-scene'));
+const script = initScriptTab($('#tab-script'));
 initGalleryTab($('#tab-gallery'));
 
 function showTab(name) {
@@ -35,6 +37,7 @@ function showTab(name) {
   else stage.pause();
   if (name === 'ai') ai.autoConnect();
   if (name === 'character') character.shown();
+  if (name === 'script') script.shown();
   if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
 }
 

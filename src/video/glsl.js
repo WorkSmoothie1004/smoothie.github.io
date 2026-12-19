@@ -267,3 +267,14 @@ void main() {
   if (uShowDepth > 0.5) col = vec3(depth); // 깊이 맵 보기(밝을수록 가까움)
   outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
+
+/** 덧그리기 패스: 글자(자막)를 그린 캔버스를 다 그린 장면 위에 얹는다. 텍스처는 알파를 미리 곱해 올린다. */
+export const OVERLAY_FS = `#version 300 es
+precision mediump float;
+in vec2 vUV;
+out vec4 outColor;
+uniform sampler2D uTex;
+uniform float uAlpha;
+void main() {
+  outColor = texture(uTex, vec2(vUV.x, 1.0 - vUV.y)) * uAlpha;
+}`;

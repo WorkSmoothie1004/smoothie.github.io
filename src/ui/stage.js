@@ -4,6 +4,7 @@ import { SourceManager } from '../video/sources.js';
 import { frameAt, layout, assetIdsOf } from '../video/timeline.js';
 import { exportVideo } from '../video/exporter.js';
 import { AudioPreview, renderMix } from '../video/audio.js';
+import { placeCaptions, captionAt, drawCaption } from '../video/captions.js';
 import { FX_DEFAULTS } from '../video/fx.js';
 import { state, outputDims } from '../state.js';
 import { bus, el, fmtTime, fmtBytes, toast, downloadBlob, makeThumb } from '../lib/util.js';
@@ -58,6 +59,7 @@ class Stage {
     bus.on('draft:changed', () => this.mode === 'draft' && this.refresh());
     bus.on('shots:changed', () => this.mode === 'scene' && this.refresh());
     bus.on('output:changed', () => this.refresh());
+    bus.on('captions:changed', () => { if (!this.playing) this.draw(); });
     // 미리 듣기: 씬빌더에서 재생하는 동안 샷이나 소리가 바뀌면 바뀐 대로 다시 건다
     this.audio = new AudioPreview();
     bus.on('shots:changed', () => this._playAudio());
@@ -69,6 +71,31 @@ class Stage {
     if (!this.playing || this.mode !== 'scene') return;
     this.audio.start(state.shots, state.audio.tracks, () => this.time, () => this.playing && this.mode === 'scene')
       .catch((e) => console.warn('[audio] 미리 듣기 실패:', e.message));
+  }
+
+  /** 씬빌더에서 시각 t 에 보일 자막({cap, text, alpha}). 없거나 자막을 꺼 두었으면 null */
+  captionAt(t = this.time) {
+    const c = state.captions;
+    if (this.mode !== 'scene' || !c.on || !c.items.length) return null;
+    return captionAt(placeCaptions(c.items, layout(state.shots).items), t);
+  }
+
+  /** 방금 그린 장면 위에 자막을 덧그린다. 글자 그림은 글이나 모양이 바뀔 때만 새로 만든다. */
+  _drawCaption(t) {
+    const hit = this.captionAt(t);
+    if (!hit) return;
+    const { width, height } = this.renderer;
+    const c = state.captions;
+    const key = [hit.text, width, height, c.size, c.pos, c.look].join('\u0001');
+    if (key !== this._capKey) {
+      this._capCanvas ||= document.createElement('canvas');
+      this._capCanvas.width = width;
+      this._capCanvas.height = height;
+      drawCaption(this._capCanvas.getContext('2d'), width, height, hit.text, c);
+      this.renderer.setOverlay(this._capCanvas);
+      this._capKey = key;
+    }
+    this.renderer.drawOverlay(hit.alpha);
   }
 
   shots() {
@@ -116,6 +143,7 @@ class Stage {
     const frame = frameAt(shots, this.time, this.sources.get, this.renderer.aspect);
     this.sources.syncVideos(frame, this.playing); // 영상 클립을 지금 시각에 맞춘다(장면이 늦게 준비되면 다시 그려진다)
     this.renderer.render(frame);
+    if (frame) this._drawCaption(this.time);
     const total = this.total();
     this.scrub.value = total > 0 ? Math.round((this.time / total) * 1000) : 0;
     this.timeLabel.textContent = `${fmtTime(this.time)} / ${fmtTime(total)}`;
@@ -229,6 +257,7 @@ class Stage {
           const frame = frameAt(shots, t, this.sources.get, aspect);
           await this.sources.seekVideos(frame);
           this.renderer.render(frame);
+          this._drawCaption(t); // 자막도 미리보기와 같은 그림으로 함께 찍는다
         },
         duration,
         fps: state.output.fps,
@@ -247,6 +276,7 @@ class Stage {
         width: full.width, height: full.height, fps: state.output.fps, duration, ext: result.ext, codec: result.codec,
         shots: shots.length, clips: shots.filter((x) => x.kind === 'clip').length || undefined,
         audio: result.audioCodec || undefined,
+        captions: (this.mode === 'scene' && state.captions.on && placeCaptions(state.captions.items, layout(shots).items).length) || undefined,
       });
       downloadBlob(result.blob, `smoothie-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${result.ext}`);
       toast(`영상 완성! ${result.ext.toUpperCase()} · ${full.width}×${full.height}${result.audioCodec ? ' · 소리 포함' : ''} · ${fmtBytes(result.blob.size)} — 갤러리에도 저장했어요`, 'ok', 6000);

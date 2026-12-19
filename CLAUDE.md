@@ -52,8 +52,10 @@ npm start            # http://127.0.0.1:8080
 - `AudioEncoder`는 https나 localhost에서만 있다(`about:blank`에서는 undefined). 이 Chromium(리눅스)은 AAC(`mp4a.40.2`)를 만들지 못하고 Opus만 된다 → MP4에도 Opus가 들어간다. AAC 경로는 여기서 돌지 않으니 됐다고 쓰지 않는다. H.264를 못 쓰는 브라우저(WebM 경로)는 `VideoEncoder.isConfigSupported`를 잠깐 바꿔 흉내 낸다(끝나면 되돌린다).
 - 내레이션(글 → 목소리)의 진짜 모델은 `[온라인]` 단계에서만 돈다(398MB를 받는다). 오프라인 점검은 워커 자리에 가짜를 끼운다: `page.route('**/src/engines/tts.worker.js', …)`로 660Hz 음을 돌려주는 워커를 내주고 페이지를 새로 고친다(워커는 한 번 만들면 계속 쓰기 때문). 가짜 워커는 받은 일을 `BroadcastChannel('tts-mock')`로 알려 준다. 끝나면 `unroute` 하고 다시 새로 고친다.
 - **페이지를 새로 고친 단계는 씬빌더 탭을 한 번 열어 두고 끝낸다.** 새로 고치면 미리보기(`stage.mode`)가 `draft`로 돌아가, 뒤 단계의 `stage.total()`이 씬빌더 전체가 아니라 샷 하나의 길이를 돌려준다.
-- `confirm()` 창은 누르기 **전에** `page.waitForEvent('dialog')`를 걸어 두고 받는다. 내레이션은 목소리 모델을 받아 두지 않았으면 만들기 전에 한 번 묻는다.
+- `confirm()` 창이 뜨는 단추는 `clickAsk(선택자, 받아들일지)`로 누른다(창에 답하는 일을 누르기 **전에** 걸어 두고, 창의 글을 돌려준다). `page.waitForEvent('dialog')`를 걸고 `page.click`을 기다리는 식은 쓰지 않는다 — 창이 누르는 도중에 뜨면 click이 끝나지 않아 30초 뒤 멈추고, 열린 창 때문에 뒤 단계까지 멈춘다(12/19 온라인 점검에서 실제로 걸림). 내레이션·대본·목소리 들어 보기는 목소리 모델을 받아 두지 않았으면 만들기 전에 한 번 묻는다.
 - 목소리가 맞는 말을 하는지는 귀 대신 음성 인식으로 본다: 만든 WAV를 Whisper(small)에 넣어 되받아 적은 글을 넣은 글과 견준다(자동 점검에는 없다 — 모델이 1GB). 개발 환경에서는 Hugging Face 파이썬 내려받기가 멈추므로 모델 파일을 curl로 `huggingface.co/<저장소>/resolve/main/<파일>`에서 받아 폴더째 읽히고 `HF_HUB_OFFLINE=1`로 돌린다. 44.1kHz → 16kHz는 `scipy.signal.resample_poly`로 직접 바꾼다(torchaudio 없음). 되받아 적은 글은 숫자를 숫자로 적고 소리가 같은 말을 다르게 적으니, 다르다고 바로 목소리 탓으로 쓰지 않는다.
+- 자막이 화면에 찍혔는지는 `captionInk(t)`로 본다: 자막을 켰을 때와 껐을 때의 미리보기에서 흰 점 수의 차이를 위·가운데·아래 띠별로 센다. 자막 글꼴은 PC의 기본 글꼴이라(개발 환경은 WenQuanYi) 글자 모양·줄 수에 기대는 점검은 쓰지 않는다. 내려받는 파일 이름에 한글을 넣으면 이 Chromium은 이름을 `download`로 바꾼다 → 파일 이름은 영문으로 준다.
+- 대본 점검은 가짜 목소리 워커 `MOCK_TTS_SCRIPT`를 쓴다: 길이가 `0.6 + 0.08 × 글자 수`초로 정해져 있어 샷 길이·시작 시각을 숫자로 맞춰 볼 수 있고, 여자 목소리(F)는 660Hz·남자 목소리(M)는 330Hz 음을 내 누가 말했는지 `tones()`로 가린다. '천천히'가 든 줄은 끝나지 않는다(멈추기 점검용). 씬빌더에 올라간 것은 `sceneNow()`(샷·소리·자막을 타임라인 시각으로), 화면 안내는 `scriptStatus(정규식)`으로 본다. 대본의 장면 그림은 단계 안의 모의 서버(`scriptCloud`, `box.failAt`번째 요청에 400)로 받는다.
 - AI 영상 탭의 그리는 횟수(`#ai-steps`)는 접힌 「고급 설정」 안에 있어 `page.fill`이 기다리다 멈춘다. `setSteps(n)`으로 넣는다.
 - 무료 이미지 서버 모의 응답(`cloudRoute`)은 필요한 단계에서만 `page.route(CLOUD_URL, cloudRoute)`로 켜고 끝나면 끈다.
 - 점검이 멈추면 그때 화면에 떠 있던 안내와 실패한 요청이 함께 찍힌다.
@@ -72,9 +74,10 @@ npm start            # http://127.0.0.1:8080
 | --- | --- |
 | `index.html`, `assets/app.css` | 화면 뼈대와 스타일 |
 | `src/main.js` | 시작점, 탭 전환 |
-| `src/state.js` | 프로젝트 상태(샷, 출력 설정, 얹은 소리 `state.audio.tracks`). localStorage `smoothie:project:v1`. 소리를 바꾸면 `touchAudio()` |
+| `src/state.js` | 프로젝트 상태(샷, 출력 설정, 얹은 소리 `state.audio.tracks`, 자막 `state.captions`). localStorage `smoothie:project:v1`. 소리를 바꾸면 `touchAudio()`, 자막을 바꾸면 `touchCaptions()`. `touchShots()`는 없어진 샷에 묶여 있던 소리·자막을 함께 지운다 |
 | `src/lib/` | DOM 도우미, IndexedDB(`smoothie-studio`), 에셋 관리 |
-| `src/lib/characters.js` | 캐릭터 보관함(localStorage `smoothie:characters:v1`): 이름 규칙·로마자 표기, 프롬프트의 `@이름` 찾기, 엔진에 보낼 영어 프롬프트 조립(`castPrompt`) |
+| `src/lib/characters.js` | 캐릭터 보관함(localStorage `smoothie:characters:v1`): 이름 규칙·로마자 표기, 프롬프트의 `@이름` 찾기, 엔진에 보낼 영어 프롬프트 조립(`castPrompt`). 캐릭터의 목소리(`voice`·`speed`, 비우면 자동)와 `voiceOf(캐릭터)` |
+| `src/lib/script.js` | 대본 읽기(DOM 없음): `parseScript(글, 캐릭터들)` → 장면(`prompt`)과 줄(`say`·`pause`), `remainingScript()`(멈춘 자리부터 남은 대본), `estimateSeconds()`. 규칙은 파일 맨 위 주석 |
 | `src/engines/cloud.js` | 무료 서버 이미지 엔진 (Pollinations, 402/429면 `Retry-After`만큼 대기) |
 | `src/engines/sdturbo*.js` | 브라우저 안 이미지 엔진 (ONNX Runtime Web + WebGPU, 워커) |
 | `src/engines/comfy.js` | 내 PC의 ComfyUI 연결: 주소·설정 저장(localStorage `smoothie:comfy:v1`), 연결 확인과 원인 가리기, 그림 올리기, 작업 보내기·진행·취소·결과 받기 |
@@ -93,9 +96,10 @@ npm start            # http://127.0.0.1:8080
 | `src/video/timeline.js` | 샷 배치, 전환, 시간 → 프레임. 그림 샷(`newShot`)과 영상 클립 샷(`newClipShot`, `kind: 'clip'`, 앞 자르기 `clipStart`·길이 `duration`·소리 크기 `volume`), 얹는 소리(`newTrack`: `asset`·`start`·`volume`·`loop`) |
 | `src/video/audio.js` | 소리. 풀기(`decodeAudio`·`audioOf` — 영상 파일 속 소리 포함), 계획(`buildPlan(shots, tracks)` → 조각 목록), 미리 듣기(`AudioPreview`, 스테이지가 `stage.audio`로 들고 있고 재생 중에는 `clock()`이 타임라인을 이끈다), 내보낼 소리 만들기(`renderMix`, 날 소리가 없으면 null). 미리 듣기와 내보내기는 같은 계획과 같은 `schedule()`을 쓴다 — 한쪽만 고치지 않는다 |
 | `src/video/exporter.js` | WebCodecs로 프레임 단위 인코딩 (MP4/WebM), 안 되면 실시간 녹화(소리 없음). `audio`(AudioBuffer)를 주면 `pickAudioCodec`으로 고른 형식(MP4: AAC → Opus, WebM: Opus)으로 인코딩해 영상 조각 사이에 시각 순서대로 끼운다 |
+| `src/video/captions.js` | 자막. 자리 잡기(`placeCaptions(captions, layout(shots).items)` — 샷에 묶인 자막은 그 샷의 시작을 더한다), 지금 보일 자막(`captionAt`), 줄 나누기·그리기(`drawCaption` — 2D 캔버스에 그려 `renderer.setOverlay`·`drawOverlay`로 화면 위에 덮는다), SRT(`toSrt`). 미리보기·내보내기·썸네일이 `stage._drawCaption` 한 길로 그린다 — 한쪽만 고치지 않는다 |
 | `src/lib/util.js`의 `frameShown(video, t)` | 영상이 그 시각의 장면을 실제로 올릴 때까지 기다린다. `seeked` 직후에 바로 그리면 바쁜 PC에서 옛 장면이 찍힌다. 찾아가기 **전에** 걸어 두고 `seeked` 뒤에 기다린다 |
 | `src/video/sources.js` | 이미지·깊이·영상 클립 불러오기와 캐시. 내보낼 때는 `seekVideos(frame)`로 정확한 시각을 찾아간 뒤 그리고, 미리보기는 `syncVideos(frame, playing)`로 맞춘다 |
-| `src/ui/` | 탭별 화면, 공용 미리보기(`stage.js`). `ai-tab.js`가 AI 영상(내 PC 연결) 탭, `character-tab.js`가 캐릭터 탭 |
+| `src/ui/` | 탭별 화면, 공용 미리보기(`stage.js`). `ai-tab.js`가 AI 영상(내 PC 연결) 탭, `character-tab.js`가 캐릭터 탭, `script-tab.js`가 대본 탭(장면마다 `generateImage()` → 줄마다 `narrate()` → `commit()`이 샷·목소리·자막을 한꺼번에 올린다. 설정은 localStorage `smoothie:script:v1`) |
 | `tools/windows/` | 윈도우 설치 도구. `install.bat`(두 번 누르는 파일) → `install.ps1`(그래픽 카드 확인, ComfyUI 공식 묶음판 받아 풀기) → `setup.py`(묶음판의 파이썬으로 실행: 모델 받기·해시 확인, 앱 복사, 켜는 파일 `Smoothie-Start.bat` 만들기) |
 | `tools/serve.py` | 파이썬 기본 기능만 쓰는 앱 서버(127.0.0.1:8790). 설치 도구가 앱 폴더에 함께 복사한다 |
 | `tests/mock-comfy.mjs`, `tests/fixtures/` | 점검용 모의 ComfyUI 서버와, 진짜 ComfyUI가 만든 3KB 영상(앞 절반 파랑·뒤 절반 주황), 소리가 든 1초 영상 `clip-tone.webm`(초록 화면 + 440Hz, ffmpeg로 만듦) |
@@ -108,6 +112,8 @@ npm start            # http://127.0.0.1:8080
 - **이미지 엔진**: `generate({ prompt, width, height, seed, signal, onStatus, refs })`가 Blob을 돌려주는 객체를 만들어 `image-tab.js`의 엔진 선택에 연결한다. 캐릭터 기준 그림을 볼 수 있는 엔진이면 `referenceReady()`가 true를 돌려주게 하고, `refs`(Blob 배열, 프롬프트의 image 1·image 2 순서)를 받아 쓴다. 볼 수 없는 엔진은 `refs`를 무시하면 된다(프롬프트에 생김새 설명이 붙어서 온다).
 - **캐릭터가 나오는 프롬프트**: 직접 조립하지 말고 `generateImage()`(이미지)나 `castPrompt()`(그 밖)를 거친다. 이름은 번역하는 동안 `X`·`Y`·`Z`·`W`로 지키고, 번역이 이름을 빠뜨리면 앞에 덧붙인다.
 - **씬빌더에 넣을 수 있는 것**: 갤러리의 영상은 `addClipToScene(asset, { clipStart })`(`src/ui/cards.js`)로 넣는다. 소리(`kind: 'audio'` 에셋, `addAudioAsset`)는 `addTrackToScene(asset)`으로 얹는다 — 만든 소리(내레이션·음악)도 소리 에셋으로 갤러리에 넣고 이 길을 탄다. 클립 샷은 깊이·카메라를 쓰지 않는다(평평한 깊이 `FLAT_DEPTH`).
+- **샷에 묶이는 소리·자막**: 소리 조각(`newTrack`)과 자막(`newCaption`)에 `shot`(샷 id)을 주면 `start`·`end`가 그 샷의 시작에서 잰 시간이 된다(`anchorOf(item, layout(shots).items)`). 샷을 옮기면 따라가고, 샷을 지우면 `touchShots()`가 함께 지운다. 화면(씬빌더)은 타임라인 시각으로 보여 주고 고칠 때 다시 샷 기준으로 바꿔 적는다. 대본처럼 "이 장면에 딸린 것"은 묶고, 손으로 얹는 것은 묶지 않는다(`shot: null`).
+- **대본 형식을 바꾸면** `src/lib/script.js`의 규칙과 대본 탭의 도움말(`.script-help`)·예시(`exampleScript()`)·README의 예시를 함께 고친다. 한 줄이 48자를 넘으면 문장 단위로 나눠 자막이 길어지지 않게 한다.
 - **만든 목소리**: `narrate()`의 결과를 `addNarrationAsset(result, 글)`로 갤러리에 넣고 `addTrackToScene(asset, { start, volume, quiet })`로 얹는다. 목소리 모델·목소리 목록을 바꾸면 `tts.worker.js`의 `REPO`(판을 고정한 주소)·`MODELS`(파일 크기)와 `tts.js`의 `TTS_VOICES`·`TTS_MODEL_MB`를 같이 고친다. 모델 라이선스(OpenRAIL-M)의 쓰임 제한 안내(화면의 `.tts-note`, README)는 지우지 않는다. 화면에 내놓는 말(언어)은 실제로 만들어 음성 인식으로 되받아 적어 본 것만 넣는다. 조각의 길이 계산(`tts.worker.js`의 `PAD`·`SHORT_EXTRA`)을 건드리면 짧은 대사("네, 좋아요." "응, 알았어." 같은 한 음절 + 쉼표 + 한 낱말)를 목소리 여럿·빠르기 셋으로 만들어 되받아 적어 본다 — 시간이 모자라면 뒷말이 통째로 빠지는데 오류 없이 지나간다.
 - **AI 영상의 크기·길이·초안·조각 수**: `comfy-workflows.js`의 `VIDEO_SIZES`·`VIDEO_LENGTHS`·`DRAFT_SIZES`·`VIDEO_PARTS`. Wan 2.2 5B는 가로·세로가 32의 배수여야 한다. 초안 크기는 480p급 아래로 내리지 않는다(448×256은 실제 모델에서 그림이 뭉개졌다).
 - **내 PC(ComfyUI) 작업 프리셋**: `comfy-workflows.js`에 API 형식 그래프를 돌려주는 함수를 더하고, 필요한 노드·모델 파일을 `connectComfy()`의 `object_info` 목록과 `findWanModels()` 같은 확인 함수로 먼저 검사한다. 노드 이름과 입력 이름은 짐작하지 말고 ComfyUI 소스나 `/object_info` 응답으로 확인한다(선택 목록은 `[[값…], {…}]`과 `["COMBO", {options}]` 두 모양이 있다). ComfyUI(GPL-3.0)의 코드는 이 저장소에 넣지 않는다.

@@ -32,7 +32,7 @@ function persist() {
   bus.emit('characters:changed');
 }
 
-/** @returns {Array<{id:string,name:string,nameEn:string,desc:string,descEn:string,refId:string|null,created:number}>} */
+/** @returns {Array<{id:string,name:string,nameEn:string,desc:string,descEn:string,refId:string|null,voice:string,speed:number,created:number}>} */
 export const listCharacters = () => [...load()];
 export const getCharacter = (id) => load().find((c) => c.id === id) || null;
 /** 이 이미지가 어느 캐릭터의 기준 그림인지 (아니면 null) */
@@ -71,7 +71,7 @@ export function nameProblem(name, exceptId = null) {
  * 캐릭터를 새로 만들거나 고친다. 생김새가 한국어면 영어로 한 번 옮겨 저장해 둔다(매번 같은 영어가 나가야 생김새가 덜 흔들린다).
  * descEn 을 직접 주면 그 말을 그대로 쓴다.
  */
-export async function saveCharacter({ id = null, name, desc, descEn = '', refId = null }, { signal, onStatus } = {}) {
+export async function saveCharacter({ id = null, name, desc, descEn = '', refId = null, voice = '', speed = 0 }, { signal, onStatus } = {}) {
   const problem = nameProblem(name, id);
   if (problem) throw new Error(problem);
   const d = String(desc || '').trim();
@@ -87,7 +87,11 @@ export async function saveCharacter({ id = null, name, desc, descEn = '', refId 
   const list = load();
   const prev = id ? list.find((c) => c.id === id) : null;
   const n = String(name).trim();
-  const rec = { id: prev?.id || uid('char'), name: n, nameEn: romanize(n), desc: d, descEn: en.replace(/[.\s]+$/, ''), refId: refId || null, created: prev?.created || Date.now() };
+  const rec = {
+    id: prev?.id || uid('char'), name: n, nameEn: romanize(n), desc: d, descEn: en.replace(/[.\s]+$/, ''), refId: refId || null,
+    voice: String(voice || ''), speed: Number(speed) || 0, // 대본을 읽힐 때 쓸 목소리. 비어 있으면 voiceOf() 가 골라 준다
+    created: prev?.created || Date.now(),
+  };
   if (prev) list[list.indexOf(prev)] = rec;
   else list.push(rec);
   persist();
@@ -100,6 +104,21 @@ export function removeCharacter(id) {
   if (i < 0) return;
   list.splice(i, 1);
   persist();
+}
+
+// ── 목소리
+
+// 목소리를 정하지 않은 캐릭터에게 차례로 나눠 줄 목소리(서로 다르게 들리도록 남·여를 번갈아). 값은 tts.js 의 TTS_VOICES 에 있어야 한다.
+const AUTO_VOICES = ['M4', 'F2', 'M1', 'F5', 'M2', 'F1', 'M5', 'F4', 'M3', 'F3'];
+export const DEFAULT_SPEED = 1.05;
+
+/**
+ * 대본에서 이 캐릭터의 대사를 읽을 목소리와 빠르기. 캐릭터 탭에서 정해 두지 않았으면 보관함 순서대로 서로 다른 목소리를 준다.
+ * @returns {{voice:string, speed:number, auto:boolean}}
+ */
+export function voiceOf(character) {
+  const i = Math.max(0, load().findIndex((c) => c.id === character?.id));
+  return { voice: character?.voice || AUTO_VOICES[i % AUTO_VOICES.length], speed: Number(character?.speed) || DEFAULT_SPEED, auto: !character?.voice };
 }
 
 // ── 프롬프트에서 @이름 찾기

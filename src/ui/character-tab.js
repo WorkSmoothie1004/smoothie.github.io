@@ -2,7 +2,8 @@
 // 여기서 만든 캐릭터는 이미지·AI 영상 탭의 프롬프트에서 @이름 으로 불러 쓴다.
 import { el, bus, toast, randomSeed } from '../lib/util.js';
 import { thumbUrlById } from '../lib/assets.js';
-import { listCharacters, getCharacter, saveCharacter, removeCharacter, nameProblem, romanize, NAME_MAX, MAX_CAST } from '../lib/characters.js';
+import { listCharacters, getCharacter, saveCharacter, removeCharacter, nameProblem, romanize, voiceOf, DEFAULT_SPEED, NAME_MAX, MAX_CAST } from '../lib/characters.js';
+import { narrate, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_MODEL_MB } from '../engines/tts.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { comfyInfo } from '../engines/comfy.js';
 import { KLEIN_FILES, findKleinModels } from '../engines/comfy-workflows.js';
@@ -30,6 +31,13 @@ export function initCharacterTab(root) {
   const saveBtn = el('button', { class: 'btn btn-primary btn-wide', id: 'char-save', onclick: save }, '💾 캐릭터 저장');
   const newBtn = el('button', { class: 'btn btn-wide', id: 'char-new', hidden: true, onclick: () => edit(null) }, '＋ 새 캐릭터 만들기');
   const status = el('p', { class: 'status-line', id: 'char-status', 'aria-live': 'polite' });
+  // 목소리: 「대본」 탭에서 이 캐릭터의 대사를 읽을 목소리
+  const voice = el('select', { id: 'char-voice', 'aria-label': '목소리' }, el('option', { value: '' }, '자동 (캐릭터마다 다르게)'), TTS_VOICES.map((v) => el('option', { value: v.id }, v.label)));
+  const speed = el('select', { id: 'char-speed', 'aria-label': '말 빠르기' }, TTS_SPEEDS.map((s) => el('option', { value: s.id }, s.label)));
+  const voiceTest = el('button', { class: 'btn btn-small', id: 'char-voice-test', type: 'button', onclick: tryVoice }, '🔊 들어 보기');
+  const voiceStatus = el('p', { class: 'hint', id: 'char-voice-status', role: 'status' });
+  let voiceCtrl = null;
+  let voiceAudio = null;
   const formTitle = el('h2', {}, '새 캐릭터');
   const grid = el('div', { class: 'grid char-grid', id: 'char-list' });
   const modelBox = el('div', { class: 'box', id: 'char-model' });
@@ -52,6 +60,9 @@ export function initCharacterTab(root) {
     descEn.value = c?.descEn || '';
     ui.descAtTranslate = c?.desc || '';
     ui.enAuto = c?.descEn || '';
+    voice.value = c?.voice || '';
+    speed.value = String(c?.speed || DEFAULT_SPEED);
+    voiceStatus.textContent = '';
     formTitle.textContent = c ? `캐릭터 고치기 — ${c.name}` : '새 캐릭터';
     newBtn.hidden = !c;
     status.textContent = '';
@@ -89,6 +100,30 @@ export function initCharacterTab(root) {
     ui.enAuto = en;
     ui.descAtTranslate = d;
     return en;
+  }
+
+  /** 고른 목소리로 짧은 말을 만들어 들려준다 (자동이면 이 캐릭터가 받을 목소리로) */
+  async function tryVoice() {
+    if (voiceCtrl) { voiceCtrl.abort(); return; }
+    const who = name.value.trim();
+    const use = voice.value || voiceOf(ui.editing ? getCharacter(ui.editing) : null).voice;
+    voiceCtrl = new AbortController();
+    voiceTest.textContent = '멈추기';
+    try {
+      if (!(await ttsModelCached()) && !confirm(`목소리 모델(약 ${TTS_MODEL_MB}MB)을 처음 한 번 내려받습니다. 계속할까요?`)) return;
+      const res = await narrate({ text: who ? `안녕, 나는 ${who}! 만나서 반가워.` : '안녕, 만나서 반가워!', voice: use, speed: Number(speed.value), signal: voiceCtrl.signal, onStatus: (s) => { voiceStatus.textContent = s; } });
+      voiceAudio?.pause();
+      voiceAudio = new Audio(URL.createObjectURL(res.blob));
+      voiceAudio.dataset.voice = use;
+      voiceAudio.play().catch(() => {});
+      voiceStatus.textContent = `${TTS_VOICES.find((v) => v.id === use)?.label || use} 목소리입니다.`;
+      bus.emit('character:voice-tried', { voice: use, speed: Number(speed.value), seconds: res.seconds });
+    } catch (e) {
+      voiceStatus.textContent = e.name === 'AbortError' ? '' : e.message;
+    } finally {
+      voiceCtrl = null;
+      voiceTest.textContent = '🔊 들어 보기';
+    }
   }
 
   function setBusy(on) {
@@ -130,7 +165,7 @@ export function initCharacterTab(root) {
     drawBtn.hidden = false;
     try {
       const en = await ensureEnglish();
-      const { character } = await saveCharacter({ id: ui.editing, name: name.value, desc: desc.value, descEn: en, refId: ui.refId });
+      const { character } = await saveCharacter({ id: ui.editing, name: name.value, desc: desc.value, descEn: en, refId: ui.refId, voice: voice.value, speed: Number(speed.value) });
       toast(`캐릭터 「${character.name}」을(를) 저장했습니다. 프롬프트에서 @${character.name} 으로 부르세요.`, 'ok', 5000);
       edit(null);
       status.textContent = character.refId ? '' : `「${character.name}」에 기준 그림이 없어 생김새 설명만 쓰게 됩니다. 목록에서 「고치기」를 눌러 그림을 그리거나 골라 주세요.`;
@@ -147,7 +182,8 @@ export function initCharacterTab(root) {
       'article',
       { class: 'card char-card', dataset: { id: c.id, name: c.name } },
       el('button', { class: 'card-media', title: '고치기', onclick: () => edit(c.id) }, url ? el('img', { src: url, alt: `${c.name} 기준 그림`, loading: 'lazy' }) : el('span', { class: 'char-noimg' }, '기준 그림 없음')),
-      el('div', { class: 'card-body' }, el('p', { class: 'char-name' }, `@${c.name}`), el('p', { class: 'card-title', title: `${c.desc}\n${c.descEn}` }, c.desc)),
+      el('div', { class: 'card-body' }, el('p', { class: 'char-name' }, `@${c.name}`), el('p', { class: 'card-title', title: `${c.desc}\n${c.descEn}` }, c.desc),
+        el('p', { class: 'hint char-voice', dataset: { voice: voiceOf(c).voice } }, `🔊 ${(TTS_VOICES.find((v) => v.id === voiceOf(c).voice)?.label || '').split(' · ')[0]}${voiceOf(c).auto ? ' (자동)' : ''}`)),
       el(
         'div',
         { class: 'card-actions' },
@@ -225,6 +261,10 @@ export function initCharacterTab(root) {
       drawBtn,
       cancelBtn,
       el('p', { class: 'hint', id: 'char-engine-note' }),
+      el('div', { class: 'field-label' }, '목소리 (대본을 읽힐 때)'),
+      el('div', { class: 'row tight char-voice-row' }, voice, speed, voiceTest),
+      voiceStatus,
+      el('p', { class: 'hint' }, '「대본」 탭에서 이 캐릭터의 대사를 이 목소리로 읽습니다. 사람 목소리를 흉내 낸 것이 아니라 기계가 만든 목소리입니다.'),
       saveBtn,
       newBtn,
       status,

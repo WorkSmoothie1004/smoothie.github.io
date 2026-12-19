@@ -1,8 +1,9 @@
 // 씬빌더 탭: 여러 샷을 이어 붙여 한 편의 영상으로 만든다.
-import { el, bus, toast, fmtTime, clamp } from '../lib/util.js';
+import { el, bus, toast, fmtTime, clamp, downloadBlob } from '../lib/util.js';
 import { CAMERA_BY_ID } from '../video/camera.js';
-import { TRANSITIONS, CLIP_MIN, layout, cloneShot, newShot, fitClip } from '../video/timeline.js';
-import { state, touchShots, touchDraft, touchAudio } from '../state.js';
+import { TRANSITIONS, CLIP_MIN, layout, cloneShot, newShot, fitClip, newCaption, anchorOf } from '../video/timeline.js';
+import { CAPTION_SIZES, CAPTION_POSITIONS, CAPTION_LOOKS, CAPTION_DEFAULT, placeCaptions, toSrt } from '../video/captions.js';
+import { state, touchShots, touchDraft, touchAudio, touchCaptions } from '../state.js';
 import { thumbUrlById, getAsset } from '../lib/assets.js';
 import { audioOf } from '../video/audio.js';
 import { stage } from './stage.js';
@@ -14,6 +15,8 @@ const TTS_KEY = 'smoothie:tts:v1'; // 마지막에 고른 목소리·빠르기·
 const loadTtsPrefs = () => { try { return JSON.parse(localStorage.getItem(TTS_KEY)) || {}; } catch { return {}; } };
 
 const round2 = (n) => Math.round(n * 100) / 100;
+/** 그림 샷 하나의 가장 긴 길이(초). 대본으로 만든 샷은 대사 길이만큼 길어질 수 있다 */
+export const SHOT_MAX = 60;
 
 export function initSceneTab(root) {
   const stageHost = el('div', { class: 'stage-host', id: 'scene-stage-host' });
@@ -125,6 +128,105 @@ export function initSceneTab(root) {
     audioList
   );
 
+  // 자막 칸: 영상 위에 그리는 글자. 미리보기에 바로 보이고 내보낸 영상에 함께 찍힌다
+  const capList = el('div', { class: 'audio-list cap-list', id: 'caption-list' });
+  const pick = (id, label, list, key) => {
+    const sel = el('select', { id, 'aria-label': label, onchange: () => { state.captions[key] = sel.value; touchCaptions(); } }, list.map((o) => el('option', { value: o.id }, o.name)));
+    return sel;
+  };
+  const capOn = el('input', { type: 'checkbox', id: 'caption-on', onchange: () => { state.captions.on = capOn.checked; touchCaptions(); } });
+  const capSize = pick('caption-size', '자막 크기', CAPTION_SIZES, 'size');
+  const capPos = pick('caption-pos', '자막 자리', CAPTION_POSITIONS, 'pos');
+  const capLook = pick('caption-look', '자막 모양', CAPTION_LOOKS, 'look');
+  const placedCaptions = () => placeCaptions(state.captions.items, layout(state.shots).items);
+  const capAdd = el('button', {
+    class: 'btn', id: 'caption-add', title: '지금 미리보기가 멈춰 있는 자리에 자막을 한 줄 넣습니다',
+    onclick: () => {
+      const { total } = layout(state.shots);
+      if (!state.shots.length) return toast('자막은 영상 위에 얹습니다. 먼저 샷을 하나 이상 넣어 주세요', 'warn');
+      const at = stage.mode === 'scene' ? Math.min(stage.time, Math.max(0, total - 0.5)) : 0;
+      const cap = newCaption('', round2(at), round2(Math.min(total, at + CAPTION_DEFAULT)));
+      state.captions.items.push(cap);
+      touchCaptions();
+      capList.querySelector(`[data-id="${cap.id}"] [data-field="text"]`)?.focus();
+    },
+  }, '＋ 자막 추가');
+  const capSrt = el('button', {
+    class: 'btn', id: 'caption-srt', title: '자막을 따로 올릴 수 있는 파일(SRT)로 받습니다. 유튜브 등에 자막으로 올릴 때 씁니다',
+    onclick: () => {
+      const srt = toSrt(placedCaptions());
+      if (!srt) return toast('받을 자막이 없습니다', 'warn');
+      downloadBlob(new Blob([srt], { type: 'text/plain;charset=utf-8' }), 'smoothie-captions.srt');
+    },
+  }, '자막 파일(.srt)');
+  const capClear = el('button', {
+    class: 'btn', id: 'caption-clear',
+    onclick: () => {
+      if (!state.captions.items.length || !confirm('자막을 모두 지울까요?')) return;
+      state.captions.items.length = 0;
+      touchCaptions();
+    },
+  }, '모두 지우기');
+  const capPanel = el(
+    'section',
+    { class: 'audio-panel', id: 'scene-captions', 'aria-label': '자막' },
+    el('div', { class: 'audio-head' }, el('h3', {}, '💬 자막'),
+      el('span', { class: 'hint' }, '영상 위에 글자를 얹습니다. 미리보기에 바로 보이고, 내보낸 영상에 그대로 찍힙니다.'),
+      el('span', { class: 'spacer' }), capAdd, capSrt, capClear),
+    el('div', { class: 'tts-row cap-style' },
+      el('label', { class: 'check-field', title: '끄면 자막을 지우지 않고 화면과 내보낸 영상에서만 숨깁니다' }, capOn, el('span', {}, '자막 보이기')),
+      el('label', { class: 'mini-field' }, el('span', {}, '크기'), capSize),
+      el('label', { class: 'mini-field' }, el('span', {}, '자리'), capPos),
+      el('label', { class: 'mini-field' }, el('span', {}, '모양'), capLook)),
+    capList
+  );
+
+  function renderCaptions() {
+    const c = state.captions;
+    capOn.checked = !!c.on;
+    capSize.value = c.size;
+    capPos.value = c.pos;
+    capLook.value = c.look;
+    const { items, total } = layout(state.shots);
+    if (!c.items.length) {
+      capList.replaceChildren(el('p', { class: 'hint audio-empty' }, '아직 자막이 없어요. 「＋ 자막 추가」로 한 줄씩 넣거나, 「대본」 탭에서 대본을 넣으면 대사마다 자막이 저절로 깔립니다.'));
+      return;
+    }
+    capList.replaceChildren(...placeCaptions(c.items, items).map((p, i) => {
+      const cap = p.cap;
+      const base = p.start - cap.start; // 샷에 묶인 자막이면 그 샷의 시작, 아니면 0
+      const shotNo = cap.shot ? items.findIndex((it) => it.shot.id === cap.shot) + 1 : 0;
+      const text = el('input', {
+        type: 'text', value: cap.text, maxlength: 200, placeholder: '자막 글을 적으세요', 'aria-label': `자막 ${i + 1} 글`, dataset: { field: 'text' },
+        onchange: () => { cap.text = text.value; touchCaptions(); },
+      });
+      const start = el('input', {
+        type: 'number', min: 0, step: 0.1, value: round2(p.start), 'aria-label': `자막 ${i + 1} 시작(초)`, dataset: { field: 'start' },
+        onchange: () => {
+          const len = cap.end - cap.start; // 시작을 옮기면 길이는 그대로 두고 통째로 옮긴다
+          cap.start = Math.max(0, (Number(start.value) || 0) - base);
+          cap.end = cap.start + len;
+          touchCaptions();
+        },
+      });
+      const end = el('input', {
+        type: 'number', min: 0, step: 0.1, value: round2(p.end), 'aria-label': `자막 ${i + 1} 끝(초)`, dataset: { field: 'end' },
+        onchange: () => { cap.end = Math.max(cap.start + 0.2, (Number(end.value) || 0) - base); touchCaptions(); },
+      });
+      return el(
+        'div',
+        { class: 'audio-row cap-row', dataset: { id: cap.id, shot: cap.shot || '' } },
+        el('button', { class: 'btn btn-small', title: '이 자막이 나오는 자리로 이동', 'aria-label': `자막 ${i + 1} 자리로 이동`, dataset: { act: 'jump' }, onclick: () => stage.seek(p.start + 0.15) }, fmtTime(p.start)),
+        text,
+        shotNo ? el('span', { class: 'chip chip-muted anchor-chip', title: '이 자막은 이 샷에 묶여 있어, 샷을 옮기면 함께 따라가고 샷을 지우면 함께 지워집니다' }, `샷 ${shotNo}`) : null,
+        el('label', { class: 'mini-field' }, el('span', {}, '시작'), start),
+        el('label', { class: 'mini-field' }, el('span', {}, '끝'), end),
+        total > 0 && p.start >= total - 0.01 ? el('span', { class: 'hint audio-late' }, '영상이 끝난 뒤라 보이지 않아요') : null,
+        el('button', { class: 'btn btn-small', title: '이 자막 지우기', 'aria-label': '자막 지우기', dataset: { act: 'remove' }, onclick: () => { c.items.splice(c.items.indexOf(cap), 1); touchCaptions(); } }, '🗑')
+      );
+    }));
+  }
+
   root.append(
     el(
       'section',
@@ -133,7 +235,8 @@ export function initSceneTab(root) {
       stageHost,
       el('div', { class: 'action-bar' }, outputControls(), el('div', { class: 'row actions' }, clearBtn, clipBtn, extendBtn, exportBtn)),
       strip,
-      audioPanel
+      audioPanel,
+      capPanel
     )
   );
 
@@ -189,8 +292,8 @@ export function initSceneTab(root) {
             onchange: () => { shot.duration = Number(dur.value) || shot.clipLength; fitClip(shot); touchShots(); },
           })
           : el('input', {
-            type: 'number', min: 1, max: 12, step: 0.5, value: shot.duration, 'aria-label': `샷 ${i + 1} 길이(초)`, dataset: { field: 'duration' },
-            onchange: () => { shot.duration = Math.min(12, Math.max(1, Number(dur.value) || 4)); touchShots(); },
+            type: 'number', min: 1, max: SHOT_MAX, step: 0.5, value: round2(shot.duration), 'aria-label': `샷 ${i + 1} 길이(초)`, dataset: { field: 'duration' },
+            onchange: () => { shot.duration = Math.min(SHOT_MAX, Math.max(1, Number(dur.value) || 4)); touchShots(); },
           });
         const cut = isClip && el('input', {
           type: 'number', min: 0, max: round2(shot.clipLength - CLIP_MIN), step: 0.1, value: round2(shot.clipStart), 'aria-label': `샷 ${i + 1} 앞에서 자르기(초)`, dataset: { field: 'clipStart' },
@@ -245,7 +348,7 @@ export function initSceneTab(root) {
   /** 소리 칸: 얹은 소리마다 시작 시각·크기·반복을 정한다 */
   async function renderAudio() {
     const tracks = state.audio.tracks;
-    const { total } = layout(state.shots);
+    const { items, total } = layout(state.shots);
     if (!tracks.length) {
       audioList.replaceChildren(el('p', { class: 'hint audio-empty' }, '아직 얹은 소리가 없어요. 「＋ 소리 얹기」로 가지고 있는 음악이나 목소리 파일(MP3·WAV 등)을 넣거나, 「🗣 내레이션 만들기」로 글을 목소리로 바꿔 보세요.'));
       return;
@@ -255,20 +358,23 @@ export function initSceneTab(root) {
       const remove = el('button', { class: 'btn btn-small', title: '이 소리를 씬빌더에서 빼기 (갤러리에는 남습니다)', 'aria-label': '소리 빼기', dataset: { act: 'remove' }, onclick: () => { state.audio.tracks.splice(i, 1); touchAudio(); } }, '🗑');
       if (!asset) return el('div', { class: 'audio-row audio-missing', dataset: { index: i } }, el('span', { class: 'audio-name' }, '갤러리에서 지워진 소리 파일'), el('span', { class: 'spacer' }), remove);
       const m = asset.meta || {};
+      const base = anchorOf(t, items) ?? 0; // 샷에 묶인 소리는 그 샷의 시작을 더해 보여 준다
+      const shotNo = t.shot ? items.findIndex((it) => it.shot.id === t.shot) + 1 : 0;
       const start = el('input', {
-        type: 'number', min: 0, step: 0.1, value: round2(t.start), 'aria-label': `소리 ${i + 1} 시작 시각(초)`, dataset: { field: 'start' }, title: '영상의 몇 초부터 이 소리가 날지',
-        onchange: () => { t.start = Math.max(0, Number(start.value) || 0); touchAudio(); },
+        type: 'number', min: 0, step: 0.1, value: round2(base + t.start), 'aria-label': `소리 ${i + 1} 시작 시각(초)`, dataset: { field: 'start' }, title: '영상의 몇 초부터 이 소리가 날지',
+        onchange: () => { t.start = Math.max(0, (Number(start.value) || 0) - base); touchAudio(); },
       });
       const volume = el('input', {
         type: 'number', min: 0, max: 150, step: 5, value: Math.round(t.volume * 100), 'aria-label': `소리 ${i + 1} 크기(%)`, dataset: { field: 'volume' },
         onchange: () => { t.volume = clamp((Number(volume.value) || 0) / 100, 0, 1.5); touchAudio(); },
       });
       const loop = el('input', { type: 'checkbox', checked: !!t.loop, dataset: { field: 'loop' }, onchange: () => { t.loop = loop.checked; touchAudio(); } });
-      const late = total > 0 && t.start >= total - 0.01;
+      const late = total > 0 && base + t.start >= total - 0.01;
       return el(
         'div',
-        { class: 'audio-row', dataset: { index: i, id: t.asset } },
+        { class: 'audio-row', dataset: { index: i, id: t.asset, shot: t.shot || '' } },
         el('span', { class: 'audio-name', title: m.name || '' }, `♪ ${m.name || '소리'} · ${fmtTime(m.duration || 0)}`),
+        shotNo ? el('span', { class: 'chip chip-muted anchor-chip', title: '이 소리는 이 샷에 묶여 있어, 샷을 옮기면 함께 따라가고 샷을 지우면 함께 지워집니다' }, `샷 ${shotNo}`) : null,
         el('label', { class: 'mini-field' }, el('span', {}, '시작(초)'), start),
         el('label', { class: 'mini-field' }, el('span', {}, '크기(%)'), volume),
         el('label', { class: 'check-field', title: '소리가 영상보다 짧으면 영상이 끝날 때까지 되풀이합니다' }, loop, el('span', {}, '반복')),
@@ -286,9 +392,14 @@ export function initSceneTab(root) {
   bus.on('audio:changed', renderAudio);
   bus.on('assets:changed', renderAudio);
   renderAudio();
+  bus.on('shots:changed', renderCaptions);
+  bus.on('captions:changed', renderCaptions);
+  renderCaptions();
   bus.on('stage:time', ({ shotIndex }) => {
     if (stage.mode !== 'scene') return;
     for (const c of strip.querySelectorAll('.shot-card')) c.classList.toggle('current', Number(c.dataset.index) === shotIndex);
+    const now = stage.captionAt()?.cap.id;
+    for (const r of capList.querySelectorAll('.cap-row')) r.classList.toggle('current', r.dataset.id === now);
   });
   render();
 

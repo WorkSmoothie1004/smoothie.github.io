@@ -89,7 +89,7 @@ main { height: calc(100% - var(--topbar)); }
 .field-label .count { color: var(--mango); margin-left: 4px; }
 .hint { color: var(--muted); font-size: 12px; }
 .hint.warn { color: var(--mango); }
-.status-line { color: var(--mango); font-size: 12.5px; min-height: 1.2em; }
+.status-line { color: var(--mango); font-size: 12.5px; min-height: 1.2em; flex-shrink: 0; }
 textarea, input[type="number"], input[type="text"], select {
   width: 100%; background: var(--bg); border: 1px solid var(--line-2); border-radius: 9px; padding: 9px 10px;
 }
@@ -224,6 +224,13 @@ input[type="range"] { accent-color: var(--berry); width: 100%; }
 .audio-late { color: var(--mango); }
 .audio-empty { margin: 0; }
 .check-field { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
+/* 소리·자막이 많아지면(대본 한 편) 칸 안에서 스크롤한다 */
+.audio-list { max-height: 320px; overflow-y: auto; }
+.anchor-chip { font-size: 11px; padding: 2px 8px; }
+.cap-row input[type="text"] { flex: 1; min-width: 180px; background: var(--bg); border: 1px solid var(--line-2); border-radius: 8px; padding: 6px 9px; }
+.cap-row.current { border-color: var(--mango); }
+.cap-row [data-act="jump"] { min-width: 58px; font-variant-numeric: tabular-nums; }
+.cap-style { padding: 2px 2px 0; }
 .tts-form { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; }
 .tts-form[hidden] { display: none; }
 .tts-form textarea { width: 100%; resize: vertical; min-height: 64px; }
@@ -335,3 +342,35 @@ code { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12p
   .spinner { animation-duration: 3s; }
   .toast { transition: none; }
 }
+
+/* 캐릭터 목소리 */
+.char-voice-row select { flex: 1; min-width: 0; padding: 7px 8px; }
+.char-voice-row #char-speed { flex: 0 0 86px; }
+.char-voice { margin: 2px 0 0; font-size: 11.5px; }
+
+/* 대본 탭 */
+#script-text { width: 100%; resize: vertical; min-height: 220px; font-size: 13.5px; line-height: 1.6; }
+.script-opts { align-items: flex-end; }
+.script-opts .mini-field { flex: 1; min-width: 0; }
+.script-opts .mini-field select { width: 100%; }
+.script-opts .check-field { flex: 1; padding-bottom: 7px; }
+#script-status:not(:empty) { margin: 10px 0 8px; }
+.script-help { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+.script-help code, .script-prompt code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 5px; color: var(--text); font-size: 12px; }
+.script-notes { margin: 0; padding: 8px 12px 8px 28px; border: 1px solid rgba(255, 179, 71, 0.35); border-radius: 10px; color: var(--mango); font-size: 12.5px; display: flex; flex-direction: column; gap: 3px; }
+.script-outline { display: flex; flex-direction: column; gap: 10px; max-width: 900px; }
+.script-scene { display: flex; gap: 14px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.script-scene.is-draw, .script-scene.is-voice { border-color: rgba(255, 179, 71, 0.55); }
+.script-scene.is-done { border-color: rgba(95, 227, 176, 0.45); }
+.script-thumb { flex: 0 0 148px; height: 96px; border-radius: 9px; background: var(--bg); border: 1px dashed var(--line-2); display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; overflow: hidden; }
+.script-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.script-thumb-none { height: 44px; }
+.script-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.script-head { display: flex; align-items: center; gap: 8px; }
+.script-prompt { color: var(--muted); font-size: 13px; }
+.script-lines { list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.script-line { display: flex; align-items: baseline; gap: 8px; font-size: 13.5px; }
+.script-line .chip { flex: 0 0 auto; }
+.script-voice { flex: 0 0 auto; color: var(--muted); font-size: 11.5px; }
+.script-say { min-width: 0; }
+.script-pause { color: var(--muted); font-size: 12.5px; padding-left: 4px; }

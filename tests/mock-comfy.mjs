@@ -43,6 +43,7 @@ export function startMockComfy() {
     klein: false, // FLUX.2 klein 4B 파일이 들어 있는지
     fast: false, // 빠른 영상(FastWan) LoRA 파일이 들어 있는지
     fastUnet: false, // FastWan을 미리 합친 모델 파일이 들어 있는지
+    tae: false, // 빠른 풀기용 작은 VAE(lighttaew2_2)가 models/vae_approx 에 들어 있는지
     oldComfy: false, // true 면 FLUX.2 용 기능(노드)이 없는 오래된 ComfyUI 흉내
     checkpoints: ['dreamy-v1.safetensors', 'toon-xl.safetensors'],
     pollsBeforeDone: 2, // 몇 번 물어본 뒤에 끝났다고 답할지
@@ -64,7 +65,7 @@ export function startMockComfy() {
       UNETLoader: { input: { required: { unet_name: list([...(state.fastUnet ? [FAST_UNET] : []), ...files('unet')]), weight_dtype: list(['default']) } } },
       CLIPLoader: { input: { required: { clip_name: list(files('clip')), type: list(state.oldComfy ? ['wan'] : ['wan', 'flux2']) } } },
       // 새 형식(['COMBO', {options}])도 읽는지 보려고 VAE 목록은 새 형식으로 준다
-      VAELoader: { input: { required: { vae_name: ['COMBO', { options: [...files('vae'), 'pixel_space'] }] } } },
+      VAELoader: { input: { required: { vae_name: ['COMBO', { options: [...files('vae'), ...(state.tae ? ['lighttaew2_2.safetensors'] : []), 'pixel_space'] }] } } },
       Wan22ImageToVideoLatent: { input: { required: { vae: ['VAE', {}] } } },
       CreateVideo: { input: { required: { images: ['IMAGE', {}] } } },
       SaveVideo: { input: { required: { video: ['VIDEO', {}] } } },

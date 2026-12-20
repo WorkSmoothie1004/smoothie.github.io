@@ -2252,13 +2252,15 @@ await step('AI 영상: 빠르게 — 빠른 영상 파일이 있으면 3번만 �
   wf = lastJob();
   assert(mock.state.prompts.length === jobs + 1, '작업을 한 번만 보내야 함');
   const classes = Object.values(wf).map((n) => n.class_type).sort().join(',');
-  assert(classes === 'CFGGuider,CLIPLoader,CLIPTextEncode,CLIPTextEncode,CreateVideo,KSamplerSelect,LoadImage,LoraLoaderModelOnly,ManualSigmas,ModelSamplingSD3,RandomNoise,SamplerCustomAdvanced,SaveVideo,UNETLoader,VAEDecode,VAELoader,Wan22ImageToVideoLatent', '빠른 구성의 노드가 예상과 다름: ' + classes);
+  assert(classes === 'CFGGuider,CLIPLoader,CLIPTextEncode,CreateVideo,KSamplerSelect,LoadImage,LoraLoaderModelOnly,ManualSigmas,ModelSamplingSD3,RandomNoise,SamplerCustomAdvanced,SaveVideo,UNETLoader,VAEDecode,VAELoader,Wan22ImageToVideoLatent', '빠른 구성의 노드가 예상과 다름: ' + classes);
   const idOf = (cls) => Object.keys(wf).find((k) => wf[k].class_type === cls);
   const lora = nodeOf(wf, 'LoraLoaderModelOnly').inputs;
   assert(lora.lora_name === FAST && lora.strength_model === 1 && lora.model[0] === idOf('UNETLoader'), 'LoRA를 원래 모델에 덧입히지 않음: ' + JSON.stringify(lora));
   assert(nodeOf(wf, 'ModelSamplingSD3').inputs.model[0] === idOf('LoraLoaderModelOnly'), 'LoRA를 거친 모델로 그리지 않음');
   const guider = nodeOf(wf, 'CFGGuider').inputs;
   const adv = nodeOf(wf, 'SamplerCustomAdvanced').inputs;
+  // CFG 1 이면 부정 프롬프트는 쓰이지 않으니 읽지 않는다(글 읽기 한 번)
+  assert(guider.positive[0] === idOf('CLIPTextEncode') && guider.negative[0] === guider.positive[0], '빠르게인데 부정 프롬프트를 따로 읽음: ' + JSON.stringify(guider));
   assert(nodeOf(wf, 'ManualSigmas').inputs.sigmas === '1.0, 0.757, 0.522, 0.0' && nodeOf(wf, 'KSamplerSelect').inputs.sampler_name === 'lcm' && guider.cfg === 1 && guider.model[0] === idOf('ModelSamplingSD3'), '그리는 지점·방식·CFG가 예상과 다름');
   assert(nodeOf(wf, 'RandomNoise').inputs.noise_seed === 31 && adv.latent_image[0] === idOf('Wan22ImageToVideoLatent') && adv.sigmas[0] === idOf('ManualSigmas') && nodeOf(wf, 'VAEDecode').inputs.samples[0] === idOf('SamplerCustomAdvanced'), '빠른 구성의 연결이 예상과 다름');
   const meta = await page.evaluate(async () => (await (await import('./src/lib/assets.js')).listAssets()).find((a) => a.kind === 'video' && a.meta?.engine === 'comfy')?.meta);
@@ -2306,6 +2308,65 @@ await step('AI 영상: 빠르게 — 빠른 영상 파일이 있으면 3번만 �
   await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
 });
 
+await step('AI 영상: 영상 풀기 — 작은 VAE가 있으면 마지막 풀기만 그것으로 하고, 없으면 원래 VAE로 풀고 알린다', async () => {
+  const TAE = 'lighttaew2_2.safetensors';
+  await aiReady();
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  await page.click('#ai-speed [data-id="normal"]');
+  await page.click('#ai-decode [data-id="fast"]');
+  // 파일이 없을 때: 없어도 되는 파일로 따로 알리고, 원래 VAE로 푼다
+  assert((await page.locator('#ai-models li.no').count()) === 0, '작은 VAE 파일을 빠진 필수 파일처럼 보여 줌');
+  assert((await page.locator('#ai-tae-missing a').getAttribute('href')) === `https://huggingface.co/lightx2v/Autoencoders/resolve/main/${TAE}`, '작은 VAE 파일 주소가 없음');
+  assert((await aiText('#ai-tae-missing')).includes('models/vae_approx'), '작은 VAE를 넣을 자리를 알려 주지 않음');
+  assert(/없어 지금은 원래 VAE로/.test(await aiText('#ai-decode-hint')), '파일이 없다는 안내가 없음: ' + (await aiText('#ai-decode-hint')));
+  await page.fill('#ai-prompt', '소녀가 손을 흔든다');
+  await page.click('#ai-size [data-id="land-s"]');
+  await page.click('#ai-length [data-id="49"]');
+  if (await page.isChecked('#ai-draft')) await page.uncheck('#ai-draft');
+  const vaeOf = (wf, input) => wf[input[0]]?.class_type === 'VAELoader' ? wf[input[0]].inputs.vae_name : null;
+  const run = async () => {
+    const jobs = mock.state.prompts.length;
+    await page.click('#ai-go');
+    await waitText('#ai-status', /완료! 갤러리에 저장했습니다/, 30000);
+    await aiIdle();
+    assert(mock.state.prompts.length === jobs + 1, '작업을 한 번만 보내야 함');
+    return lastJob();
+  };
+  let wf = await run();
+  await waitToast(/작은 VAE 파일\(46MB\)이 없어 원래 VAE로 풉니다/);
+  assert(vaeOf(wf, nodeOf(wf, 'VAEDecode').inputs.vae) === 'wan2.2_vae.safetensors', '파일이 없는데 다른 VAE로 풂');
+
+  // 파일을 넣고 다시 연결하면: 시작 그림은 원래 VAE로 읽고, 마지막 풀기만 작은 VAE로
+  mock.state.tae = true;
+  await page.click('#ai-connect');
+  await page.waitForFunction((t) => document.querySelector('#ai-models').textContent.includes('빠른 풀기: ' + t), TAE);
+  assert(/몇 초 만에/.test(await aiText('#ai-decode-hint')), '빠른 풀기 안내가 예상과 다름: ' + (await aiText('#ai-decode-hint')));
+  assert(!(await page.locator('#ai-decode-hint').getAttribute('class')).includes('warn'), '파일이 있는데 경고로 보임');
+  wf = await run();
+  assert(vaeOf(wf, nodeOf(wf, 'VAEDecode').inputs.vae) === TAE, '작은 VAE로 풀지 않음: ' + JSON.stringify(nodeOf(wf, 'VAEDecode')));
+  assert(vaeOf(wf, nodeOf(wf, 'Wan22ImageToVideoLatent').inputs.vae) === 'wan2.2_vae.safetensors', '시작 그림을 원래 VAE로 읽지 않음');
+  assert(Object.values(wf).filter((n) => n.class_type === 'VAELoader').length === 2, 'VAE를 둘(원래·작은 것) 읽어야 함');
+  let meta = await page.evaluate(async () => (await (await import('./src/lib/assets.js')).listAssets()).find((a) => a.kind === 'video' && a.meta?.engine === 'comfy')?.meta);
+  assert(meta?.decode === 'fast', '만든 영상에 빠른 풀기 기록이 없음: ' + JSON.stringify(meta));
+
+  // 「깨끗하게」를 고르면 파일이 있어도 원래 VAE로 푼다 (빠르게 그리기와 함께 써도 된다)
+  await page.click('#ai-decode [data-id="clean"]');
+  assert(/가장 깨끗하지만/.test(await aiText('#ai-decode-hint')), '깨끗하게 안내가 없음');
+  wf = await run();
+  assert(vaeOf(wf, nodeOf(wf, 'VAEDecode').inputs.vae) === 'wan2.2_vae.safetensors' && Object.values(wf).filter((n) => n.class_type === 'VAELoader').length === 1, '깨끗하게인데 작은 VAE를 씀');
+  meta = await page.evaluate(async () => (await (await import('./src/lib/assets.js')).listAssets()).find((a) => a.kind === 'video' && a.meta?.engine === 'comfy')?.meta);
+  assert(meta?.decode === 'clean', '만든 영상에 깨끗하게 기록이 없음: ' + JSON.stringify(meta));
+  // 고른 것은 다시 열어도 남는다
+  assert((await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}').decode)) === 'clean', '고른 풀기 방식을 저장하지 않음');
+
+  await page.click('#ai-decode [data-id="fast"]');
+  await page.click('#ai-speed [data-id="fast"]');
+  mock.state.tae = false;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => !!document.querySelector('#ai-tae-missing'));
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+});
+
 await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱을 복사해 켜는 파일을 만든다', async () => {
   const win = path.join(ROOT, 'tools', 'windows');
   const py = (args, opts = {}) => spawnSync('python3', args, { encoding: 'utf8', timeout: 120000, ...opts });
@@ -2343,13 +2404,13 @@ await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱�
 
   // ② 설치 도구가 받는 모델이 앱이 찾는 모델과 같아야 한다 (이름·넣을 자리·주소)
   const listed = JSON.parse(py([path.join(win, 'setup.py'), '--print-models']).stdout);
-  const inApp = await page.evaluate(async () => { const m = await import('./src/engines/comfy-workflows.js'); return { video: [...m.WAN_FILES, m.FAST_WAN_FILE], image: m.KLEIN_FILES }; });
+  const inApp = await page.evaluate(async () => { const m = await import('./src/engines/comfy-workflows.js'); return { video: [...m.WAN_FILES, m.FAST_WAN_FILE, m.TAE_FILE], image: m.KLEIN_FILES }; });
   for (const group of ['video', 'image']) {
     assert(listed[group].length === inApp[group].length, `${group} 모델 개수가 앱과 다름`);
     for (const f of inApp[group]) {
       const m = listed[group].find((x) => x.file === f.file);
       assert(m && `models/${m.folder}` === f.folder && m.url === f.url, `설치 도구의 ${f.file} 이 앱과 다름`);
-      assert(m.size > 1e8 && /^[0-9a-f]{64}$/.test(m.sha256), `${f.file} 의 크기·해시가 없음`);
+      assert(m.size > 1e7 && /^[0-9a-f]{64}$/.test(m.sha256), `${f.file} 의 크기·해시가 없음`); // 가장 작은 것: 작은 VAE 46MB
     }
   }
 

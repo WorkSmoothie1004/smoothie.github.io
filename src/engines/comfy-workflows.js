@@ -40,6 +40,16 @@ export const FAST_WAN_FILE = {
 // LoRA를 덧입히지 않으니 그만큼 메모리가 덜 든다(12/20 개발 환경 CPU: LoRA를 덧입히다 13GB 한도를 넘었다).
 const FAST_UNET = /fastwan.*\.safetensors$/i;
 export const FAST_SIGMAS = '1.0, 0.757, 0.522, 0.0';
+
+// ── 빠른 풀기: 그린 결과(latent)를 영상으로 푸는 작은 VAE. LightTAE for Wan 2.2(lightx2v/Autoencoders, Apache-2.0, 46MB).
+// ComfyUI 기본 VAELoader가 models/vae_approx 의 이 이름(lighttaew2_2)을 알아보고 읽는다 — 이름을 바꾸거나 하위 폴더에 넣으면 못 읽는다.
+// 시작 그림을 읽는 쪽(Wan22ImageToVideoLatent)은 원래 VAE를 그대로 쓰고, 마지막에 푸는 것만 바꾼다.
+// 2026-12-21 진짜 ComfyUI(CPU)에서 같은 그리기 결과를 둘로 풀어 봤다: 원래 VAE 350.1초 → 2.2초. 털 결이 조금 거칠어진다(ROADMAP 기록).
+export const TAE_FILE = {
+  key: 'tae', label: '작은 VAE (빠른 풀기)', file: 'lighttaew2_2.safetensors', folder: 'models/vae_approx', size: '46MB',
+  url: 'https://huggingface.co/lightx2v/Autoencoders/resolve/main/lighttaew2_2.safetensors',
+  match: /^lighttaew2_2\.(safetensors|pth)$/,
+};
 export const FAST_STEPS = 3;
 const FAST_NODES = ['LoraLoaderModelOnly', 'RandomNoise', 'CFGGuider', 'KSamplerSelect', 'ManualSigmas', 'SamplerCustomAdvanced'];
 
@@ -96,7 +106,9 @@ export function findWanModels(info) {
   const fastUnet = pick(lists.unets, FAST_UNET);
   const fastNodesMissing = FAST_NODES.filter((n) => !info?.nodes?.[n] && !(fastUnet && n === 'LoraLoaderModelOnly'));
   const fastPick = fastUnet ? { unet: fastUnet } : fast ? { lora: fast } : null;
-  return { ...found, missing, nodesMissing, ready, fast, fastUnet, fastPick, fastNodesMissing, fastReady: ready && !!fastPick && !fastNodesMissing.length };
+  // 빠른 풀기: 작은 VAE (원래 VAE 목록에 함께 나온다)
+  const tae = pick(lists.vaes, TAE_FILE.match);
+  return { ...found, missing, nodesMissing, ready, fast, fastUnet, fastPick, fastNodesMissing, fastReady: ready && !!fastPick && !fastNodesMissing.length, tae };
 }
 
 // 영상 저장 노드는 ComfyUI 버전에 따라 입력 이름이 다르다(옛: format·codec, 새: format·format.codec). 둘 다 적으면 양쪽에서 통한다.
@@ -105,8 +117,9 @@ const saveVideo = (video, prefix) => ({ class_type: 'SaveVideo', inputs: { video
 /**
  * 그림 → 영상 (Wan 2.2 5B). image 는 uploadImage 가 돌려준 파일 이름. 없으면 글만으로 만든다.
  * fast 를 주면 3번만 그린다(steps·cfg 는 쓰지 않는다): { lora } 는 원래 모델에 LoRA를 덧입히고, { unet } 은 FastWan을 합친 모델 파일을 그대로 쓴다.
+ * tae(작은 VAE 파일 이름)를 주면 마지막에 영상으로 푸는 것만 그 VAE로 한다.
  */
-export function wanImageToVideo({ models, image = null, prompt, negative = WAN_NEGATIVE, width, height, length = 49, steps = 20, cfg = 5, seed = 0, fast = null }) {
+export function wanImageToVideo({ models, image = null, prompt, negative = WAN_NEGATIVE, width, height, length = 49, steps = 20, cfg = 5, seed = 0, fast = null, tae = null }) {
   const wf = {
     1: models.gguf
       ? { class_type: 'UnetLoaderGGUF', inputs: { unet_name: models.gguf } }
@@ -135,10 +148,18 @@ export function wanImageToVideo({ models, image = null, prompt, negative = WAN_N
   if (fast) {
     wf[2].inputs.shift = 5; // FastWan 의 flow_shift. 그리는 지점을 직접 주므로 실제로는 거의 쓰이지 않는다
     wf[14] = { class_type: 'RandomNoise', inputs: { noise_seed: seed } };
-    wf[15] = { class_type: 'CFGGuider', inputs: { model: ['2', 0], positive: ['5', 0], negative: ['6', 0], cfg: 1 } };
+    // CFG 1 이면 ComfyUI가 부정 프롬프트를 계산에 쓰지 않는다(samplers.py의 cfg1 최적화) → 읽는 것도 건너뛴다.
+    // 같은 프롬프트를 두 자리에 넣어 글 읽기를 한 번으로 줄인다(12/21 CPU: 약 23초 절약, 풀어 낸 장면은 픽셀까지 같음 —
+    // 파일 바이트는 ComfyUI가 넣는 작업 기록 때문에 달라진다).
+    delete wf[6];
+    wf[15] = { class_type: 'CFGGuider', inputs: { model: ['2', 0], positive: ['5', 0], negative: ['5', 0], cfg: 1 } };
     wf[16] = { class_type: 'KSamplerSelect', inputs: { sampler_name: 'lcm' } };
     wf[17] = { class_type: 'ManualSigmas', inputs: { sigmas: FAST_SIGMAS } };
     wf[9] = { class_type: 'SamplerCustomAdvanced', inputs: { noise: ['14', 0], guider: ['15', 0], sampler: ['16', 0], sigmas: ['17', 0], latent_image: ['8', 0] } };
+  }
+  if (tae) {
+    wf[18] = { class_type: 'VAELoader', inputs: { vae_name: tae } };
+    wf[10].inputs.vae = ['18', 0];
   }
   return wf;
 }

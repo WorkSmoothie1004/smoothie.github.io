@@ -39,6 +39,11 @@ MODELS = {
         {'file': 'Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors', 'folder': 'loras', 'size': 660874456,
          'sha256': '79290493711b022e1c6e655d803715cd8a91a75cdb139856cad46f354e2f681c',
          'url': f'{HF}/Kijai/WanVideo_comfy/resolve/main/FastWan/Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors'},
+        # 빠른 풀기: 그린 결과를 영상으로 푸는 작은 VAE(LightTAE, lightx2v/Autoencoders, Apache-2.0).
+        # ComfyUI는 models/vae_approx 의 이 이름 그대로를 알아본다 — 이름을 바꾸지 않는다
+        {'file': 'lighttaew2_2.safetensors', 'folder': 'vae_approx', 'size': 45684280,
+         'sha256': '10124099e0c9864db4e6bcd0f09d822282753e553d344fcf2748cf50140ba16a',
+         'url': f'{HF}/lightx2v/Autoencoders/resolve/main/lighttaew2_2.safetensors'},
     ],
     'image': [
         {'file': 'flux-2-klein-4b-fp8.safetensors', 'folder': 'diffusion_models', 'size': 4070624520,

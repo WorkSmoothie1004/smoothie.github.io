@@ -6,7 +6,7 @@ import {
   refreshComfy, ensureComfy, comfyInfo, runWorkflow, uploadImage, localAccessState,
 } from '../engines/comfy.js';
 import {
-  WAN_FILES, FAST_WAN_FILE, FAST_STEPS, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
+  WAN_FILES, FAST_WAN_FILE, FAST_STEPS, TAE_FILE, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
   findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow,
 } from '../engines/comfy-workflows.js';
 import { findMentions, castPrompt } from '../lib/characters.js';
@@ -61,6 +61,7 @@ export function initAiTab(root) {
     parts: VIDEO_PARTS.some((p) => p.id === saved.parts) ? saved.parts : 1, // 길게 만들기: 이어 만들 조각 수
     draft: !!saved.draft, // 초안으로 먼저 보기
     speed: saved.speed === 'normal' ? 'normal' : 'fast', // 빠르게(FastWan 3번) · 꼼꼼하게(원래 20번)
+    decode: saved.decode === 'clean' ? 'clean' : 'fast', // 영상 풀기: 빠르게(작은 VAE) · 깨끗하게(원래 VAE)
     models: null, // 마지막으로 연결했을 때 찾은 영상 모델 파일
     startId: null,
     busy: false,
@@ -106,7 +107,8 @@ export function initAiTab(root) {
         el('span', { class: 'hint' }, '윈도우 묶음판(portable)은 run_nvidia_gpu.bat 파일을 메모장으로 열어, python 으로 시작하는 줄 끝에 --enable-cors-header 부터 뒤쪽을 붙여 넣으면 됩니다.')),
       el('li', {}, '영상 모델 파일 3개(합쳐서 약 18GB)를 내려받아 ComfyUI 폴더 안의 정해진 자리에 넣습니다.',
         el('ul', { class: 'file-list' }, WAN_FILES.map((f) => el('li', {}, el('a', { href: f.url, target: '_blank', rel: 'noopener' }, f.file), ` (${f.size}) → `, el('code', {}, f.folder)))),
-        el('span', { class: 'hint' }, '⚡ 빠르게 만들려면 하나 더: ', el('a', { href: FAST_WAN_FILE.url, target: '_blank', rel: 'noopener' }, FAST_WAN_FILE.file), ` (${FAST_WAN_FILE.size}) → `, el('code', {}, FAST_WAN_FILE.folder))),
+        el('span', { class: 'hint' }, '⚡ 빠르게 만들려면 하나 더: ', el('a', { href: FAST_WAN_FILE.url, target: '_blank', rel: 'noopener' }, FAST_WAN_FILE.file), ` (${FAST_WAN_FILE.size}) → `, el('code', {}, FAST_WAN_FILE.folder)),
+        el('span', { class: 'hint', id: 'ai-guide-tae' }, '⚡ 영상으로 푸는 것까지 빠르게 하려면: ', el('a', { href: TAE_FILE.url, target: '_blank', rel: 'noopener' }, TAE_FILE.file), ` (${TAE_FILE.size}) → `, el('code', {}, TAE_FILE.folder), ' (파일 이름을 바꾸지 마세요)')),
       el('li', {}, '위의 「연결 확인」을 누릅니다. 브라우저가 내 PC(로컬 네트워크)에 연결해도 되는지 물으면 「허용」을 눌러 주세요.')
     ),
     el('p', { class: 'hint' }, '그림과 프롬프트는 내 PC의 ComfyUI로만 보내집니다. 다른 서버로 나가지 않습니다.')
@@ -128,9 +130,13 @@ export function initAiTab(root) {
       ? row(true, `빠른 영상: ${m.fastUnet || m.fast}`)
       : el('li', { class: 'opt', id: 'ai-fast-missing' }, el('span', { class: 'mark' }, '–'), el('span', {}, '빠른 영상 파일 없음 (없어도 되지만 있으면 몇 배 빨라집니다) — ', el('a', { href: FAST_WAN_FILE.url, target: '_blank', rel: 'noopener' }, `${FAST_WAN_FILE.file} (${FAST_WAN_FILE.size})`), ' 를 ', el('code', {}, FAST_WAN_FILE.folder), ' 에 넣어 주세요')));
     if (m.fastPick && m.fastNodesMissing.length) rows.push(row(false, `빠르게 만들려면 ComfyUI를 최신으로 업데이트해 주세요 (없는 기능: ${m.fastNodesMissing.join(', ')})`));
+    rows.push(m.tae
+      ? row(true, `빠른 풀기: ${m.tae}`)
+      : el('li', { class: 'opt', id: 'ai-tae-missing' }, el('span', { class: 'mark' }, '–'), el('span', {}, '빠른 풀기 파일 없음 (없어도 되지만 있으면 영상으로 푸는 시간이 수십 배 줄어듭니다) — ', el('a', { href: TAE_FILE.url, target: '_blank', rel: 'noopener' }, `${TAE_FILE.file} (${TAE_FILE.size})`), ' 를 이름 그대로 ', el('code', {}, TAE_FILE.folder), ' 에 넣어 주세요')));
     modelList.replaceChildren(...rows);
     ui.models = m;
     syncSpeed();
+    syncDecode();
   }
 
   function showConn(info, error) {
@@ -241,6 +247,23 @@ export function initAiTab(root) {
             ? `빠른 영상 파일(FastWan, ${FAST_WAN_FILE.size})이 없어 지금은 꼼꼼하게로 만듭니다. 「처음이라면」 안내의 3번에서 받을 수 있습니다.`
             : '지금 ComfyUI에는 빠르게 만드는 기능이 없어 꼼꼼하게로 만듭니다. ComfyUI를 최신으로 업데이트해 주세요.';
   }
+  // 영상 풀기: 그린 결과(latent)를 영상으로 바꾸는 단계. 그래픽 카드 없는 PC에서는 이것이 가장 오래 걸렸다(12/21 측정)
+  const decodeHint = el('p', { class: 'hint', id: 'ai-decode-hint' });
+  const decodeRow = chipRow('ai-decode', [
+    { id: 'fast', name: '⚡ 빠르게', title: `작은 VAE(${TAE_FILE.file})로 풉니다` },
+    { id: 'clean', name: '깨끗하게', title: '원래 VAE로 풉니다' },
+  ], () => ui.decode, (v) => { ui.decode = v; saveComfySettings({ decode: v }); syncDecode(); });
+  function syncDecode() {
+    const m = ui.models;
+    decodeHint.classList.toggle('warn', ui.decode === 'fast' && !!m?.ready && !m.tae);
+    decodeHint.textContent = ui.decode === 'clean'
+      ? '원래 VAE로 풉니다. 가장 깨끗하지만, 그래픽 카드 없는 PC에서는 1초짜리를 푸는 데만 몇 분 걸립니다.'
+      : !m
+        ? `작은 VAE 파일(${TAE_FILE.size})이 있으면 영상으로 푸는 시간을 수십 배 줄입니다. 연결하면 파일이 있는지 알려 드립니다.`
+        : m.tae
+          ? '작은 VAE로 풀어 몇 초 만에 끝냅니다. 털·머리카락 같은 잔결이 원래 VAE보다 조금 거칠 수 있습니다. 마음에 드는 장면을 마지막으로 뽑을 때는 「깨끗하게」를 권합니다.'
+          : `작은 VAE 파일(${TAE_FILE.file}, ${TAE_FILE.size})이 없어 지금은 원래 VAE로 풉니다. 「처음이라면」 안내의 3번에서 받을 수 있습니다.`;
+  }
   const sizeRow = chipRow('ai-size', VIDEO_SIZES.map((s) => ({ ...s, title: `${s.width}×${s.height}` })), () => ui.size, (v) => { ui.size = v; saveComfySettings({ size: v }); syncLong(); });
   const lengthRow = chipRow('ai-length', VIDEO_LENGTHS, () => ui.length, (v) => { ui.length = Number(v); saveComfySettings({ length: ui.length }); syncLong(); });
   // 길게 만들기: 끝 장면에서 이어 만들어 한 편으로 (Flow의 연장, Higgsfield의 Extend 에 해당)
@@ -273,6 +296,9 @@ export function initAiTab(root) {
     el('div', { class: 'field-label' }, '속도'),
     speedRow,
     speedHint,
+    el('div', { class: 'field-label' }, '영상 풀기 (VAE)'),
+    decodeRow,
+    decodeHint,
     el('div', { class: 'field-label' }, '크기'),
     sizeRow,
     el('div', { class: 'field-label' }, `길이 (1초에 ${VIDEO_FPS}장)`),
@@ -407,6 +433,9 @@ export function initAiTab(root) {
         toast(models.fastPick ? '이 ComfyUI에는 빠르게 만드는 기능이 없어 꼼꼼하게(느림)로 만듭니다. ComfyUI를 업데이트하면 빨라집니다.' : `빠른 영상 파일(${FAST_WAN_FILE.size})이 없어 꼼꼼하게(느림)로 만듭니다. 「처음이라면」 안내의 3번에서 받을 수 있습니다.`, 'warn', 7000);
       }
       const useSteps = fast ? FAST_STEPS : draft ? Math.min(fullSteps, DRAFT_STEPS) : fullSteps;
+      // 영상 풀기: 작은 VAE 파일이 있으면 그것으로 푼다. 없으면 원래 VAE로 풀고 알려 준다
+      const tae = wan && ui.decode === 'fast' ? models.tae : null;
+      if (wan && ui.decode === 'fast' && !tae) toast(`작은 VAE 파일(${TAE_FILE.size})이 없어 원래 VAE로 풉니다(느림). 「처음이라면」 안내의 3번에서 받을 수 있습니다.`, 'warn');
       const seedValue = opts.seed ?? (Number(seed.value) || randomSeed());
       const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
       const chainId = parts > 1 ? `chain_${Date.now().toString(36)}` : null;
@@ -460,14 +489,14 @@ export function initAiTab(root) {
         if (wan) {
           say('시작 이미지를 내 PC로 보내는 중…', null);
           const image = await startImageFile(info, size.width, size.height, signal);
-          workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: useSteps, seed: partSeed, fast });
+          workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: useSteps, seed: partSeed, fast, tae });
         } else {
           const image = ui.custom.slots.image ? await startImageFile(info, 0, 0, signal) : null;
           workflow = fillWorkflow(ui.custom, { prompt: promptEn, image: image || '', seed: partSeed });
         }
         const results = await runWorkflow(info.url, workflow, { signal, onStatus: say });
         const meta = { prompt: partText || undefined, seed: partSeed, model: wan ? 'wan2.2-5b' : `custom:${ui.customName}`, startFrom: ui.startId || undefined };
-        if (wan) Object.assign(meta, { frames: ui.length, steps: useSteps, speed: fast ? 'fast' : 'normal' });
+        if (wan) Object.assign(meta, { frames: ui.length, steps: useSteps, speed: fast ? 'fast' : 'normal', decode: tae ? 'fast' : 'clean' });
         if (draft) meta.draft = { size: full.id, steps: fullSteps }; // 본편으로 다시 만들 때 쓸 값
         if (opts.final) meta.finalOf = opts.final;
         if (chainId) meta.chain = { id: chainId, index: part, total: parts };
@@ -563,6 +592,7 @@ export function initAiTab(root) {
     if (VIDEO_LENGTHS.some((x) => x.id === m.frames)) { ui.length = m.frames; markChips(lengthRow, ui.length); }
     steps.value = m.draft.steps;
     if (m.speed === 'fast' || m.speed === 'normal') { ui.speed = m.speed; markChips(speedRow, ui.speed); syncSpeed(); }
+    if (m.decode === 'fast' || m.decode === 'clean') { ui.decode = m.decode; markChips(decodeRow, ui.decode); syncDecode(); }
     seed.value = m.seed;
     await setStart(m.startFrom && (await getAsset(m.startFrom)) ? m.startFrom : null);
     sync();
@@ -634,6 +664,7 @@ export function initAiTab(root) {
     customBox.hidden = ui.mode !== 'custom';
     goBtn.textContent = ui.mode === 'wan' ? '🎬 AI 영상 만들기' : '▶ 내 워크플로 실행';
     syncSpeed();
+    syncDecode();
     syncLong();
     slotNote.textContent = ui.mode === 'wan'
       ? '비워 두면 글만으로 만듭니다. 프롬프트에 @캐릭터를 쓰면 기준 그림을 보고 첫 장면부터 그려서 시작합니다(FLUX.2 klein 필요).'

@@ -292,6 +292,7 @@ code { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12p
 .check-list li { display: flex; gap: 6px; }
 .check-list .ok .mark { color: var(--mint); }
 .check-list .no { color: var(--mango); }
+.check-list .opt { color: var(--muted); }
 .check-list a { color: var(--mango); }
 .ai-progress { width: 100%; height: 6px; accent-color: var(--berry); }
 

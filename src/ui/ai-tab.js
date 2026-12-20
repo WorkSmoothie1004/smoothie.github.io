@@ -6,7 +6,7 @@ import {
   refreshComfy, ensureComfy, comfyInfo, runWorkflow, uploadImage, localAccessState,
 } from '../engines/comfy.js';
 import {
-  WAN_FILES, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
+  WAN_FILES, FAST_WAN_FILE, FAST_STEPS, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
   findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow,
 } from '../engines/comfy-workflows.js';
 import { findMentions, castPrompt } from '../lib/characters.js';
@@ -60,6 +60,8 @@ export function initAiTab(root) {
     length: VIDEO_LENGTHS.some((l) => l.id === saved.length) ? saved.length : VIDEO_LENGTHS[0].id,
     parts: VIDEO_PARTS.some((p) => p.id === saved.parts) ? saved.parts : 1, // 길게 만들기: 이어 만들 조각 수
     draft: !!saved.draft, // 초안으로 먼저 보기
+    speed: saved.speed === 'normal' ? 'normal' : 'fast', // 빠르게(FastWan 3번) · 꼼꼼하게(원래 20번)
+    models: null, // 마지막으로 연결했을 때 찾은 영상 모델 파일
     startId: null,
     busy: false,
     ctrl: null,
@@ -103,7 +105,8 @@ export function initAiTab(root) {
       el('li', {}, 'ComfyUI를 아래 옵션을 붙여 실행합니다. 이 사이트에서 오는 연결만 받게 하는 옵션입니다.', el('div', { class: 'code-row' }, cmd, copyBtn),
         el('span', { class: 'hint' }, '윈도우 묶음판(portable)은 run_nvidia_gpu.bat 파일을 메모장으로 열어, python 으로 시작하는 줄 끝에 --enable-cors-header 부터 뒤쪽을 붙여 넣으면 됩니다.')),
       el('li', {}, '영상 모델 파일 3개(합쳐서 약 18GB)를 내려받아 ComfyUI 폴더 안의 정해진 자리에 넣습니다.',
-        el('ul', { class: 'file-list' }, WAN_FILES.map((f) => el('li', {}, el('a', { href: f.url, target: '_blank', rel: 'noopener' }, f.file), ` (${f.size}) → `, el('code', {}, f.folder))))),
+        el('ul', { class: 'file-list' }, WAN_FILES.map((f) => el('li', {}, el('a', { href: f.url, target: '_blank', rel: 'noopener' }, f.file), ` (${f.size}) → `, el('code', {}, f.folder)))),
+        el('span', { class: 'hint' }, '⚡ 빠르게 만들려면 하나 더: ', el('a', { href: FAST_WAN_FILE.url, target: '_blank', rel: 'noopener' }, FAST_WAN_FILE.file), ` (${FAST_WAN_FILE.size}) → `, el('code', {}, FAST_WAN_FILE.folder))),
       el('li', {}, '위의 「연결 확인」을 누릅니다. 브라우저가 내 PC(로컬 네트워크)에 연결해도 되는지 물으면 「허용」을 눌러 주세요.')
     ),
     el('p', { class: 'hint' }, '그림과 프롬프트는 내 PC의 ComfyUI로만 보내집니다. 다른 서버로 나가지 않습니다.')
@@ -121,7 +124,13 @@ export function initAiTab(root) {
         : row(false, `${f.label} 없음 — `, el('span', {}, el('a', { href: f.url, target: '_blank', rel: 'noopener' }, `${f.file} (${f.size})`), ' 를 ', el('code', {}, f.folder), ' 에 넣어 주세요'));
     });
     if (m.nodesMissing.length) rows.push(row(false, `ComfyUI가 오래됐습니다. 최신으로 업데이트해 주세요 (없는 기능: ${m.nodesMissing.join(', ')})`));
+    rows.push(m.fastPick
+      ? row(true, `빠른 영상: ${m.fastUnet || m.fast}`)
+      : el('li', { class: 'opt', id: 'ai-fast-missing' }, el('span', { class: 'mark' }, '–'), el('span', {}, '빠른 영상 파일 없음 (없어도 되지만 있으면 몇 배 빨라집니다) — ', el('a', { href: FAST_WAN_FILE.url, target: '_blank', rel: 'noopener' }, `${FAST_WAN_FILE.file} (${FAST_WAN_FILE.size})`), ' 를 ', el('code', {}, FAST_WAN_FILE.folder), ' 에 넣어 주세요')));
+    if (m.fastPick && m.fastNodesMissing.length) rows.push(row(false, `빠르게 만들려면 ComfyUI를 최신으로 업데이트해 주세요 (없는 기능: ${m.fastNodesMissing.join(', ')})`));
     modelList.replaceChildren(...rows);
+    ui.models = m;
+    syncSpeed();
   }
 
   function showConn(info, error) {
@@ -211,6 +220,27 @@ export function initAiTab(root) {
     markChips(row, get());
     return row;
   };
+  // 속도: 빠르게(FastWan — 3번만 그린다) · 꼼꼼하게(원래 모델 — 20번). 빠른 영상 파일이 없으면 꼼꼼하게로 만든다
+  const speedHint = el('p', { class: 'hint', id: 'ai-speed-hint' });
+  const speedRow = chipRow('ai-speed', [
+    { id: 'fast', name: '⚡ 빠르게', title: `FastWan — ${FAST_STEPS}번만 그립니다` },
+    { id: 'normal', name: '꼼꼼하게', title: '원래 모델 — 고급 설정의 그리는 횟수만큼(기본 20번)' },
+  ], () => ui.speed, (v) => { ui.speed = v; saveComfySettings({ speed: v }); syncSpeed(); syncLong(); });
+  function syncSpeed() {
+    const m = ui.models;
+    speedHint.classList.toggle('warn', ui.speed === 'fast' && !!m && !m.fastReady);
+    speedHint.textContent = ui.speed === 'normal'
+      ? '원래 모델로 그리는 횟수(기본 20번)만큼 그립니다. 빠르게보다 몇 배 오래 걸립니다.'
+      : !m
+        ? `빠른 영상 파일(FastWan, ${FAST_WAN_FILE.size})이 있으면 ${FAST_STEPS}번만 그려 몇 배 빨리 만듭니다. 연결하면 파일이 있는지 알려 드립니다.`
+        : m.fastReady
+          ? `${FAST_STEPS}번만 그려 몇 배 빨리 만듭니다(FastWan). 움직임·화질이 꼼꼼하게와 조금 다를 수 있습니다.`
+          : !m.ready
+            ? '영상 모델 파일이 아직 다 있지 않습니다. 위 목록에서 빠진 파일부터 넣어 주세요.'
+          : !m.fastPick
+            ? `빠른 영상 파일(FastWan, ${FAST_WAN_FILE.size})이 없어 지금은 꼼꼼하게로 만듭니다. 「처음이라면」 안내의 3번에서 받을 수 있습니다.`
+            : '지금 ComfyUI에는 빠르게 만드는 기능이 없어 꼼꼼하게로 만듭니다. ComfyUI를 최신으로 업데이트해 주세요.';
+  }
   const sizeRow = chipRow('ai-size', VIDEO_SIZES.map((s) => ({ ...s, title: `${s.width}×${s.height}` })), () => ui.size, (v) => { ui.size = v; saveComfySettings({ size: v }); syncLong(); });
   const lengthRow = chipRow('ai-length', VIDEO_LENGTHS, () => ui.length, (v) => { ui.length = Number(v); saveComfySettings({ length: ui.length }); syncLong(); });
   // 길게 만들기: 끝 장면에서 이어 만들어 한 편으로 (Flow의 연장, Higgsfield의 Extend 에 해당)
@@ -224,8 +254,9 @@ export function initAiTab(root) {
     const full = VIDEO_SIZES.find((x) => x.id === ui.size) || VIDEO_SIZES[0];
     const d = draftSizeOf(full);
     const same = d.width === full.width && d.height === full.height;
+    const fastNow = ui.speed === 'fast' && ui.models?.fastReady;
     draftHint.textContent = ui.draft
-      ? `${same ? `고른 크기(${d.width}×${d.height})가 이미 작아서 그리는 횟수만 줄여(${DRAFT_STEPS}번까지)` : `작게(${d.width}×${d.height})·적은 횟수(${DRAFT_STEPS}번까지)로`} 빨리 만들어 움직임부터 봅니다. 마음에 들면 결과의 「✨ 본편 만들기」로 고른 설정대로 다시 만듭니다. 같은 프롬프트·시드·시작 그림을 쓰지만 움직임이 초안과 똑같지는 않습니다.`
+      ? `${fastNow ? (same ? `고른 크기(${d.width}×${d.height})가 이미 작아서 초안과 본편이 같은 크기로` : `작게(${d.width}×${d.height})`) : same ? `고른 크기(${d.width}×${d.height})가 이미 작아서 그리는 횟수만 줄여(${DRAFT_STEPS}번까지)` : `작게(${d.width}×${d.height})·적은 횟수(${DRAFT_STEPS}번까지)로`} 빨리 만들어 움직임부터 봅니다. 마음에 들면 결과의 「✨ 본편 만들기」로 고른 설정대로 다시 만듭니다. 같은 프롬프트·시드·시작 그림을 쓰지만 움직임이 초안과 똑같지는 않습니다.`
       : '켜 두면 작고 빠른 초안부터 만듭니다. 프롬프트가 통하는지 먼저 보고 싶을 때 쓰세요.';
     for (const b of partsRow.children) b.disabled = ui.draft;
     partsHint.textContent = ui.draft
@@ -239,6 +270,9 @@ export function initAiTab(root) {
   const wanBox = el(
     'div',
     { class: 'stack' },
+    el('div', { class: 'field-label' }, '속도'),
+    speedRow,
+    speedHint,
     el('div', { class: 'field-label' }, '크기'),
     sizeRow,
     el('div', { class: 'field-label' }, `길이 (1초에 ${VIDEO_FPS}장)`),
@@ -251,7 +285,7 @@ export function initAiTab(root) {
     partsHint,
     el('details', { class: 'guide' }, el('summary', {}, '고급 설정'),
       el('div', { class: 'row' },
-        el('label', { class: 'mini-field grow' }, el('span', {}, '그리는 횟수(steps) — 많을수록 또렷하고 느림'), steps)))
+        el('label', { class: 'mini-field grow' }, el('span', {}, '그리는 횟수(steps) — 많을수록 또렷하고 느림. 「꼼꼼하게」에만 쓰입니다'), steps)))
   );
 
   // ── 내 워크플로
@@ -367,7 +401,12 @@ export function initAiTab(root) {
       const full = VIDEO_SIZES.find((s) => s.id === ui.size) || VIDEO_SIZES[0];
       const size = draft ? draftSizeOf(full) : full;
       const fullSteps = Math.min(50, Math.max(4, Number(steps.value) || 20));
-      const useSteps = draft ? Math.min(fullSteps, DRAFT_STEPS) : fullSteps;
+      // 빠르게: 빠른 영상 파일이 있으면 3번만 그린다. 없으면 꼼꼼하게로 만들고 알려 준다
+      const fast = wan && ui.speed === 'fast' && models.fastReady ? models.fastPick : null;
+      if (wan && ui.speed === 'fast' && !fast) {
+        toast(models.fastPick ? '이 ComfyUI에는 빠르게 만드는 기능이 없어 꼼꼼하게(느림)로 만듭니다. ComfyUI를 업데이트하면 빨라집니다.' : `빠른 영상 파일(${FAST_WAN_FILE.size})이 없어 꼼꼼하게(느림)로 만듭니다. 「처음이라면」 안내의 3번에서 받을 수 있습니다.`, 'warn', 7000);
+      }
+      const useSteps = fast ? FAST_STEPS : draft ? Math.min(fullSteps, DRAFT_STEPS) : fullSteps;
       const seedValue = opts.seed ?? (Number(seed.value) || randomSeed());
       const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
       const chainId = parts > 1 ? `chain_${Date.now().toString(36)}` : null;
@@ -421,14 +460,14 @@ export function initAiTab(root) {
         if (wan) {
           say('시작 이미지를 내 PC로 보내는 중…', null);
           const image = await startImageFile(info, size.width, size.height, signal);
-          workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: useSteps, seed: partSeed });
+          workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: useSteps, seed: partSeed, fast });
         } else {
           const image = ui.custom.slots.image ? await startImageFile(info, 0, 0, signal) : null;
           workflow = fillWorkflow(ui.custom, { prompt: promptEn, image: image || '', seed: partSeed });
         }
         const results = await runWorkflow(info.url, workflow, { signal, onStatus: say });
         const meta = { prompt: partText || undefined, seed: partSeed, model: wan ? 'wan2.2-5b' : `custom:${ui.customName}`, startFrom: ui.startId || undefined };
-        if (wan) Object.assign(meta, { frames: ui.length, steps: useSteps });
+        if (wan) Object.assign(meta, { frames: ui.length, steps: useSteps, speed: fast ? 'fast' : 'normal' });
         if (draft) meta.draft = { size: full.id, steps: fullSteps }; // 본편으로 다시 만들 때 쓸 값
         if (opts.final) meta.finalOf = opts.final;
         if (chainId) meta.chain = { id: chainId, index: part, total: parts };
@@ -523,6 +562,7 @@ export function initAiTab(root) {
     if (VIDEO_SIZES.some((x) => x.id === m.draft.size)) { ui.size = m.draft.size; markChips(sizeRow, ui.size); }
     if (VIDEO_LENGTHS.some((x) => x.id === m.frames)) { ui.length = m.frames; markChips(lengthRow, ui.length); }
     steps.value = m.draft.steps;
+    if (m.speed === 'fast' || m.speed === 'normal') { ui.speed = m.speed; markChips(speedRow, ui.speed); syncSpeed(); }
     seed.value = m.seed;
     await setStart(m.startFrom && (await getAsset(m.startFrom)) ? m.startFrom : null);
     sync();
@@ -593,6 +633,7 @@ export function initAiTab(root) {
     wanBox.hidden = ui.mode !== 'wan';
     customBox.hidden = ui.mode !== 'custom';
     goBtn.textContent = ui.mode === 'wan' ? '🎬 AI 영상 만들기' : '▶ 내 워크플로 실행';
+    syncSpeed();
     syncLong();
     slotNote.textContent = ui.mode === 'wan'
       ? '비워 두면 글만으로 만듭니다. 프롬프트에 @캐릭터를 쓰면 기준 그림을 보고 첫 장면부터 그려서 시작합니다(FLUX.2 klein 필요).'

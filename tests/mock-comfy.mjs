@@ -31,12 +31,18 @@ const PNG = solidPng(64, [80, 200, 120]);
 const WAN = { unet: 'wan2.2_ti2v_5B_fp16.safetensors', clip: 'umt5_xxl_fp8_e4m3fn_scaled.safetensors', vae: 'wan2.2_vae.safetensors' };
 // 캐릭터 기준 그림을 보고 그리는 모델 (FLUX.2 klein 4B)
 const KLEIN = { unet: 'flux-2-klein-4b-fp8.safetensors', clip: 'qwen_3_4b.safetensors', vae: 'flux2-vae.safetensors' };
+// 빠른 영상(FastWan) LoRA
+const FAST = 'Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors';
+// FastWan을 미리 합친 모델 파일
+const FAST_UNET = 'Wan2_2-TI2V-5B-FastWanFullAttn_bf16.safetensors';
 
 export function startMockComfy() {
   const state = {
     cors: null, // 허용할 사이트 주소. null 이면 막는다
     models: false, // Wan 2.2 파일이 들어 있는지
     klein: false, // FLUX.2 klein 4B 파일이 들어 있는지
+    fast: false, // 빠른 영상(FastWan) LoRA 파일이 들어 있는지
+    fastUnet: false, // FastWan을 미리 합친 모델 파일이 들어 있는지
     oldComfy: false, // true 면 FLUX.2 용 기능(노드)이 없는 오래된 ComfyUI 흉내
     checkpoints: ['dreamy-v1.safetensors', 'toon-xl.safetensors'],
     pollsBeforeDone: 2, // 몇 번 물어본 뒤에 끝났다고 답할지
@@ -55,7 +61,7 @@ export function startMockComfy() {
     const files = (key) => [...(state.models ? [WAN[key]] : []), ...(state.klein ? [KLEIN[key]] : [])];
     const table = {
       CheckpointLoaderSimple: { input: { required: { ckpt_name: list(state.checkpoints) } } },
-      UNETLoader: { input: { required: { unet_name: list(files('unet')), weight_dtype: list(['default']) } } },
+      UNETLoader: { input: { required: { unet_name: list([...(state.fastUnet ? [FAST_UNET] : []), ...files('unet')]), weight_dtype: list(['default']) } } },
       CLIPLoader: { input: { required: { clip_name: list(files('clip')), type: list(state.oldComfy ? ['wan'] : ['wan', 'flux2']) } } },
       // 새 형식(['COMBO', {options}])도 읽는지 보려고 VAE 목록은 새 형식으로 준다
       VAELoader: { input: { required: { vae_name: ['COMBO', { options: [...files('vae'), 'pixel_space'] }] } } },
@@ -63,7 +69,13 @@ export function startMockComfy() {
       CreateVideo: { input: { required: { images: ['IMAGE', {}] } } },
       SaveVideo: { input: { required: { video: ['VIDEO', {}] } } },
       RepeatImageBatch: { input: { required: { image: ['IMAGE', {}] } } },
+      LoraLoaderModelOnly: { input: { required: { model: ['MODEL', {}], lora_name: list(state.fast ? [FAST, 'some-style-lora.safetensors'] : ['some-style-lora.safetensors']), strength_model: ['FLOAT', {}] } } },
+      RandomNoise: { input: { required: { noise_seed: ['INT', {}] } } },
+      CFGGuider: { input: { required: { model: ['MODEL', {}], positive: ['CONDITIONING', {}], negative: ['CONDITIONING', {}], cfg: ['FLOAT', {}] } } },
+      KSamplerSelect: { input: { required: { sampler_name: list(['euler', 'lcm', 'uni_pc']) } } },
+      SamplerCustomAdvanced: { input: { required: { noise: ['NOISE', {}], guider: ['GUIDER', {}], sampler: ['SAMPLER', {}], sigmas: ['SIGMAS', {}], latent_image: ['LATENT', {}] } } },
       ...(state.oldComfy ? {} : {
+        ManualSigmas: { input: { required: { sigmas: ['STRING', {}] } } },
         ReferenceLatent: { input: { required: { conditioning: ['CONDITIONING', {}] }, optional: { latent: ['LATENT', {}] } } },
         Flux2Scheduler: { input: { required: { steps: ['INT', {}], width: ['INT', {}], height: ['INT', {}] } } },
         EmptyFlux2LatentImage: { input: { required: { width: ['INT', {}], height: ['INT', {}], batch_size: ['INT', {}] } } },

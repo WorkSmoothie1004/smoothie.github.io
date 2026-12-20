@@ -35,6 +35,10 @@ MODELS = {
         {'file': 'wan2.2_vae.safetensors', 'folder': 'vae', 'size': 1409400960,
          'sha256': 'e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156',
          'url': f'{HF}/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/vae/wan2.2_vae.safetensors'},
+        # 빠른 영상(FastWan 2.2 5B, 원본 Apache-2.0)을 LoRA로 뽑은 파일. 3번만 그려 몇 배 빨라진다
+        {'file': 'Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors', 'folder': 'loras', 'size': 660874456,
+         'sha256': '79290493711b022e1c6e655d803715cd8a91a75cdb139856cad46f354e2f681c',
+         'url': f'{HF}/Kijai/WanVideo_comfy/resolve/main/FastWan/Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors'},
     ],
     'image': [
         {'file': 'flux-2-klein-4b-fp8.safetensors', 'folder': 'diffusion_models', 'size': 4070624520,

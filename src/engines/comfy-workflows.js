@@ -25,6 +25,24 @@ export const WAN_FILES = [
 ];
 const WAN_GGUF = /wan2[._]2.*ti2v.*5b.*\.gguf$/i;
 
+// ── 빠른 영상: FastWan 2.2 5B(FastVideo, Apache-2.0)를 Wan 2.2 5B 위에 덧입히는 LoRA로 뽑은 파일(Kijai/WanVideo_comfy).
+// 원래 방식(20번 그리기 × CFG 2번 계산 = 40번)을 3번 계산으로 줄인다. 그리는 지점은 FastWan이 배운 1000·757·522 그대로
+// (DMD: 한 번에 완성본을 짐작한 뒤 다음 지점만큼 다시 흐리게 → ComfyUI의 lcm 방식과 같다). CFG는 쓰지 않는다(1).
+// 2026-12-20 진짜 ComfyUI(CPU, 메모리 13GB 한도)에서 확인한 것: 이 LoRA 구성은 ComfyUI가 오류 없이 받았지만 LoRA를 덧입히다 메모리가
+// 모자라 꺼졌다. 같은 LoRA를 미리 합친 모델 파일로(아래 { unet }) 640×640·25장을 그려 1시간 28분 → 15분이 됐고 생김새가 유지됐다(ROADMAP 기록).
+// LoRA로 끝까지 그린 결과와 그래픽 카드에서의 시간은 아직 보지 못했다.
+export const FAST_WAN_FILE = {
+  key: 'fast', label: '빠른 영상 LoRA (FastWan)', file: 'Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors', folder: 'models/loras', size: '661MB',
+  url: 'https://huggingface.co/Kijai/WanVideo_comfy/resolve/main/FastWan/Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors',
+  match: /fastwan.*\.safetensors$/i,
+};
+// LoRA 대신 FastWan을 미리 합친 모델 파일(이름에 fastwan, 예: Kijai의 Wan2_2-TI2V-5B-FastWanFullAttn_bf16, 10GB)이 있으면 그것을 쓴다.
+// LoRA를 덧입히지 않으니 그만큼 메모리가 덜 든다(12/20 개발 환경 CPU: LoRA를 덧입히다 13GB 한도를 넘었다).
+const FAST_UNET = /fastwan.*\.safetensors$/i;
+export const FAST_SIGMAS = '1.0, 0.757, 0.522, 0.0';
+export const FAST_STEPS = 3;
+const FAST_NODES = ['LoraLoaderModelOnly', 'RandomNoise', 'CFGGuider', 'KSamplerSelect', 'ManualSigmas', 'SamplerCustomAdvanced'];
+
 // 가로·세로는 32의 배수, 길이(장수)는 4의 배수 + 1 이어야 한다 (Wan22ImageToVideoLatent 의 규칙)
 export const VIDEO_SIZES = [
   { id: 'land-s', name: '가로 · 가볍게', width: 832, height: 480, shape: 'land' },
@@ -66,20 +84,29 @@ export const WAN_NEGATIVE =
  */
 export function findWanModels(info) {
   const lists = info?.lists || {};
-  const pick = (list, re) => (list || []).find((n) => re.test(n)) || null;
-  const unet = pick(lists.unets, WAN_FILES[0].match);
+  const pick = (list, re, not = null) => (list || []).find((n) => re.test(n) && !(not && not.test(n))) || null;
+  const unet = pick(lists.unets, WAN_FILES[0].match, FAST_UNET); // 원래 모델(FastWan을 합친 파일은 빼고)
   const gguf = unet ? null : pick(lists.ggufs, WAN_GGUF);
   const found = { unet, gguf, clip: pick(lists.clips, WAN_FILES[1].match), vae: pick(lists.vaes, WAN_FILES[2].match) };
   const missing = WAN_FILES.filter((f) => (f.key === 'unet' ? !unet && !gguf : !found[f.key]));
   const nodesMissing = ['Wan22ImageToVideoLatent', 'CreateVideo', 'SaveVideo'].filter((n) => !info?.nodes?.[n]);
-  return { ...found, missing, nodesMissing, ready: !missing.length && !nodesMissing.length };
+  const ready = !missing.length && !nodesMissing.length;
+  // 빠른 영상: 5B 원본 위에 덧입히는 파일이라 원본이 있어야 쓴다
+  const fast = pick(lists.loras, FAST_WAN_FILE.match);
+  const fastUnet = pick(lists.unets, FAST_UNET);
+  const fastNodesMissing = FAST_NODES.filter((n) => !info?.nodes?.[n] && !(fastUnet && n === 'LoraLoaderModelOnly'));
+  const fastPick = fastUnet ? { unet: fastUnet } : fast ? { lora: fast } : null;
+  return { ...found, missing, nodesMissing, ready, fast, fastUnet, fastPick, fastNodesMissing, fastReady: ready && !!fastPick && !fastNodesMissing.length };
 }
 
 // 영상 저장 노드는 ComfyUI 버전에 따라 입력 이름이 다르다(옛: format·codec, 새: format·format.codec). 둘 다 적으면 양쪽에서 통한다.
 const saveVideo = (video, prefix) => ({ class_type: 'SaveVideo', inputs: { video, filename_prefix: prefix, format: 'mp4', codec: 'h264', 'format.codec': 'h264' } });
 
-/** 그림 → 영상 (Wan 2.2 5B). image 는 uploadImage 가 돌려준 파일 이름. 없으면 글만으로 만든다. */
-export function wanImageToVideo({ models, image = null, prompt, negative = WAN_NEGATIVE, width, height, length = 49, steps = 20, cfg = 5, seed = 0 }) {
+/**
+ * 그림 → 영상 (Wan 2.2 5B). image 는 uploadImage 가 돌려준 파일 이름. 없으면 글만으로 만든다.
+ * fast 를 주면 3번만 그린다(steps·cfg 는 쓰지 않는다): { lora } 는 원래 모델에 LoRA를 덧입히고, { unet } 은 FastWan을 합친 모델 파일을 그대로 쓴다.
+ */
+export function wanImageToVideo({ models, image = null, prompt, negative = WAN_NEGATIVE, width, height, length = 49, steps = 20, cfg = 5, seed = 0, fast = null }) {
   const wf = {
     1: models.gguf
       ? { class_type: 'UnetLoaderGGUF', inputs: { unet_name: models.gguf } }
@@ -98,6 +125,20 @@ export function wanImageToVideo({ models, image = null, prompt, negative = WAN_N
   if (image) {
     wf[7] = { class_type: 'LoadImage', inputs: { image } };
     wf[8].inputs.start_image = ['7', 0];
+  }
+  if (fast?.unet) {
+    wf[1] = { class_type: 'UNETLoader', inputs: { unet_name: fast.unet, weight_dtype: 'default' } };
+  } else if (fast?.lora) {
+    wf[13] = { class_type: 'LoraLoaderModelOnly', inputs: { model: ['1', 0], lora_name: fast.lora, strength_model: 1 } };
+    wf[2].inputs.model = ['13', 0];
+  }
+  if (fast) {
+    wf[2].inputs.shift = 5; // FastWan 의 flow_shift. 그리는 지점을 직접 주므로 실제로는 거의 쓰이지 않는다
+    wf[14] = { class_type: 'RandomNoise', inputs: { noise_seed: seed } };
+    wf[15] = { class_type: 'CFGGuider', inputs: { model: ['2', 0], positive: ['5', 0], negative: ['6', 0], cfg: 1 } };
+    wf[16] = { class_type: 'KSamplerSelect', inputs: { sampler_name: 'lcm' } };
+    wf[17] = { class_type: 'ManualSigmas', inputs: { sigmas: FAST_SIGMAS } };
+    wf[9] = { class_type: 'SamplerCustomAdvanced', inputs: { noise: ['14', 0], guider: ['15', 0], sampler: ['16', 0], sigmas: ['17', 0], latent_image: ['8', 0] } };
   }
   return wf;
 }

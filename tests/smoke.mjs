@@ -1820,10 +1820,12 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
     x.fillStyle = '#e0a040'; x.fillRect(100, 220, 160, 200);
     return Array.from(new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer()));
   }));
-  const box = { urls: [], failAt: 0 };
-  const scriptCloud = (route) => {
+  const box = { urls: [], failAt: 0, delay: 0, answered: [] };
+  const scriptCloud = async (route) => {
     box.urls.push(route.request().url());
     const cors = { 'access-control-allow-origin': '*' };
+    if (box.delay) await new Promise((r) => setTimeout(r, box.delay)); // 그림이 오래 걸리는 서버 흉내
+    box.answered.push(Date.now());
     if (box.urls.length === box.failAt) return route.fulfill({ status: 400, headers: { ...cors, 'content-type': 'application/json' }, body: '{"error":"bad"}' });
     return route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'image/png' }, body: png });
   };
@@ -1850,7 +1852,7 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
     saveState();
     window.__ttsJobs = [];
     window.__ttsBc = new BroadcastChannel('tts-mock');
-    window.__ttsBc.onmessage = (e) => window.__ttsJobs.push(e.data);
+    window.__ttsBc.onmessage = (e) => window.__ttsJobs.push({ ...e.data, at: Date.now() });
   });
   const jobs = () => page.evaluate(() => window.__ttsJobs.splice(0));
 
@@ -1867,7 +1869,8 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
   const preview = await page.evaluate(() => [...document.querySelectorAll('#script-outline .script-line:not(.script-pause)')].map((l) => `${l.dataset.who || '내레이션'}/${l.dataset.voice}`));
   assert(preview.join() === '몽이/M2,달이/F2,내레이션/F1,몽이/M2', '미리 읽어 보기의 목소리가 예상과 다름: ' + preview);
 
-  // 한 편 만들기: 장면마다 그림 → 줄마다 목소리 → 샷·소리·자막이 한꺼번에 올라간다
+  // 한 편 만들기: 장면 그림과 목소리를 동시에 만들고 → 샷·소리·자막을 장면 순서대로 한꺼번에 올린다
+  box.delay = 1500; // 그림 한 장에 1.5초 걸리는 서버: 목소리는 그림을 기다리지 않고 먼저 만들어져야 한다
   const asked = await makeEpisode();
   assert(/약 400MB/.test(asked), '목소리 모델을 받기 전에 묻지 않음: ' + asked);
   await scriptStatus(/한 편을 씬빌더에 올렸습니다 — 장면 2개/);
@@ -1876,6 +1879,10 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
   assert(u.searchParams.get('width') === '720' && u.searchParams.get('height') === '1280', '장면 그림이 고른 화면비(9:16)로 요청되지 않음: ' + u.search);
   assert(promptOf(box.urls[0]).includes('an orange baby fox') && promptOf(box.urls[0]).includes('a black cat') && promptOf(box.urls[1]).includes('an orange baby fox') && !promptOf(box.urls[1]).includes('a black cat'), '장면 그림에 그 장면의 캐릭터 생김새가 들어가지 않음: ' + promptOf(box.urls[0]) + ' / ' + promptOf(box.urls[1]));
   let got = await jobs();
+  box.delay = 0;
+  // 겹쳐 만들기: 둘째 장면의 목소리가 둘째 그림이 돌아오기 전에 이미 시작됐다(예전에는 그림이 끝난 뒤에야 시작)
+  const secondVoice = got.find((j) => j.text === '딸기 맛이 최고야.')?.at;
+  assert(secondVoice && secondVoice < box.answered[1], `그림과 목소리를 겹쳐 만들지 않음: 둘째 장면 목소리 ${secondVoice} · 둘째 그림 끝 ${box.answered[1]}`);
   assert(got.map((j) => `${j.voice}@${j.speed}:${j.text}`).join(' | ') === 'M2@1.05:오늘 날씨 좋다! | F2@1.05:그러게. | F1@1.05:둘은 가게로 갔어요. | M2@1.05:딸기 맛이 최고야.', '목소리를 만든 순서·목소리가 예상과 다름: ' + JSON.stringify(got));
   let now = await sceneNow();
   assert(JSON.stringify(now.shots) === JSON.stringify([{ kind: 'image', secs: 5.82, cam: 'dolly-in', trans: 'cut' }, { kind: 'image', secs: 2.5, cam: 'pan-right', trans: 'cut' }]) && now.total === 8.32, '올라간 샷이 예상과 다름: ' + JSON.stringify(now.shots));
@@ -1921,7 +1928,9 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
   await page.waitForFunction(() => /장면 1개 · 말 1줄/.test(document.querySelector('#script-summary').textContent));
   await makeEpisode();
   await scriptStatus(/목소리 1\/1/);
-  assert((await page.evaluate(() => document.querySelector('#script-outline .script-scene').dataset.state)) === 'voice' && (await page.isHidden('#script-make')), '만드는 동안의 화면이 예상과 다름');
+  // 그림과 목소리를 함께 만드니, 그림이 끝나면 '목소리 만드는 중'으로 바뀐다
+  await page.waitForFunction(() => document.querySelector('#script-outline .script-scene')?.dataset.state === 'voice');
+  assert(await page.isHidden('#script-make'), '만드는 동안의 화면이 예상과 다름');
   await page.click('#script-cancel');
   await scriptStatus(/^멈췄습니다\.$/);
   assert((await sceneNow()).shots.length === 3 && (await page.inputValue('#script-text')) === '# 셋째 장면 들판\n천천히 읽는 줄.', '멈췄는데 반쪽짜리 장면이 올라갔거나 대본이 바뀜');
@@ -2200,6 +2209,103 @@ await step('AI 영상: 길게 만들기는 끝 장면에서 이어 만들어 씬
   await page.click('#ai-parts [data-id="1"]');
 });
 
+await step('AI 영상: 빠르게 — 빠른 영상 파일이 있으면 3번만 그리는 구성으로 보내고, 없으면 꼼꼼하게로 만들고 알린다', async () => {
+  const FAST = 'Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors';
+  await aiReady();
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  await page.click('#ai-speed [data-id="fast"]');
+  // 파일이 없을 때: 없어도 되는 파일로 따로 알리고(빠진 필수 파일로 세지 않는다), 꼼꼼하게로 만든다
+  assert((await page.locator('#ai-models li.no').count()) === 0, '빠른 영상 파일을 빠진 필수 파일처럼 보여 줌');
+  assert((await page.locator('#ai-fast-missing a').getAttribute('href')) === `https://huggingface.co/Kijai/WanVideo_comfy/resolve/main/FastWan/${FAST}`, '빠른 영상 파일 주소가 없음');
+  assert(/없어 지금은 꼼꼼하게로/.test(await aiText('#ai-speed-hint')), '파일이 없다는 안내가 없음: ' + (await aiText('#ai-speed-hint')));
+  await page.fill('#ai-prompt', '소녀가 손을 흔든다');
+  await page.click('#ai-size [data-id="land-s"]');
+  await page.click('#ai-length [data-id="49"]');
+  await setSteps(20);
+  await page.fill('#ai-seed', '31');
+  if (await page.isChecked('#ai-draft')) await page.uncheck('#ai-draft');
+  let jobs = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitToast(/빠른 영상 파일\(661MB\)이 없어 꼼꼼하게/);
+  await waitText('#ai-status', /완료! 갤러리에 저장했습니다/, 30000);
+  await aiIdle();
+  let wf = lastJob();
+  assert(mock.state.prompts.length === jobs + 1 && nodeOf(wf, 'KSampler')?.inputs.steps === 20 && !nodeOf(wf, 'LoraLoaderModelOnly'), '파일이 없는데 빠른 구성으로 보냄');
+
+  // 파일을 넣고 다시 연결하면: LoRA를 덧입히고 1.0·0.757·0.522 세 지점만 그린다(CFG 1, lcm)
+  mock.state.fast = true;
+  await page.click('#ai-connect');
+  await page.waitForFunction((f) => document.querySelector('#ai-models').textContent.includes('빠른 영상: ' + f), FAST);
+  assert(/3번만 그려/.test(await aiText('#ai-speed-hint')), '빠르게 안내가 예상과 다름: ' + (await aiText('#ai-speed-hint')));
+  // 초안: 빠르게면 크기만 줄인다(횟수는 그대로 3번)
+  await page.click('#ai-size [data-id="port"]');
+  await page.check('#ai-draft');
+  const dh = await aiText('#ai-draft-hint');
+  assert(dh.includes('작게(480×832)') && !dh.includes('번까지'), '빠르게일 때 초안 안내가 예상과 다름: ' + dh);
+  await page.uncheck('#ai-draft');
+  await page.click('#ai-size [data-id="land-s"]');
+  await page.fill('#ai-seed', '31'); // 만들고 나면 시드가 새로 바뀌므로 다시 넣는다
+  jobs = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitText('#ai-status', /완료! 갤러리에 저장했습니다/, 30000);
+  await aiIdle();
+  wf = lastJob();
+  assert(mock.state.prompts.length === jobs + 1, '작업을 한 번만 보내야 함');
+  const classes = Object.values(wf).map((n) => n.class_type).sort().join(',');
+  assert(classes === 'CFGGuider,CLIPLoader,CLIPTextEncode,CLIPTextEncode,CreateVideo,KSamplerSelect,LoadImage,LoraLoaderModelOnly,ManualSigmas,ModelSamplingSD3,RandomNoise,SamplerCustomAdvanced,SaveVideo,UNETLoader,VAEDecode,VAELoader,Wan22ImageToVideoLatent', '빠른 구성의 노드가 예상과 다름: ' + classes);
+  const idOf = (cls) => Object.keys(wf).find((k) => wf[k].class_type === cls);
+  const lora = nodeOf(wf, 'LoraLoaderModelOnly').inputs;
+  assert(lora.lora_name === FAST && lora.strength_model === 1 && lora.model[0] === idOf('UNETLoader'), 'LoRA를 원래 모델에 덧입히지 않음: ' + JSON.stringify(lora));
+  assert(nodeOf(wf, 'ModelSamplingSD3').inputs.model[0] === idOf('LoraLoaderModelOnly'), 'LoRA를 거친 모델로 그리지 않음');
+  const guider = nodeOf(wf, 'CFGGuider').inputs;
+  const adv = nodeOf(wf, 'SamplerCustomAdvanced').inputs;
+  assert(nodeOf(wf, 'ManualSigmas').inputs.sigmas === '1.0, 0.757, 0.522, 0.0' && nodeOf(wf, 'KSamplerSelect').inputs.sampler_name === 'lcm' && guider.cfg === 1 && guider.model[0] === idOf('ModelSamplingSD3'), '그리는 지점·방식·CFG가 예상과 다름');
+  assert(nodeOf(wf, 'RandomNoise').inputs.noise_seed === 31 && adv.latent_image[0] === idOf('Wan22ImageToVideoLatent') && adv.sigmas[0] === idOf('ManualSigmas') && nodeOf(wf, 'VAEDecode').inputs.samples[0] === idOf('SamplerCustomAdvanced'), '빠른 구성의 연결이 예상과 다름');
+  const meta = await page.evaluate(async () => (await (await import('./src/lib/assets.js')).listAssets()).find((a) => a.kind === 'video' && a.meta?.engine === 'comfy')?.meta);
+  assert(meta?.speed === 'fast' && meta.steps === 3, '만든 영상에 빠르게·3번 기록이 없음: ' + JSON.stringify(meta));
+
+  // FastWan을 미리 합친 모델 파일이 있으면 LoRA 없이 그 파일로 그린다(덧입히는 메모리가 들지 않는다). 원래 모델 자리에는 쓰지 않는다
+  mock.state.fastUnet = true;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => document.querySelector('#ai-models').textContent.includes('빠른 영상: Wan2_2-TI2V-5B-FastWanFullAttn_bf16'));
+  assert((await aiText('#ai-models')).includes('영상 모델: wan2.2_ti2v_5B_fp16.safetensors'), '합친 모델 파일을 원래 모델 자리에 씀: ' + (await aiText('#ai-models')));
+  jobs = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitText('#ai-status', /완료! 갤러리에 저장했습니다/, 30000);
+  await aiIdle();
+  wf = lastJob();
+  assert(mock.state.prompts.length === jobs + 1 && nodeOf(wf, 'UNETLoader').inputs.unet_name === 'Wan2_2-TI2V-5B-FastWanFullAttn_bf16.safetensors' && !nodeOf(wf, 'LoraLoaderModelOnly') && nodeOf(wf, 'ManualSigmas') && nodeOf(wf, 'ModelSamplingSD3').inputs.model[0] === Object.keys(wf).find((k) => wf[k].class_type === 'UNETLoader'), '합친 모델 파일로 빠르게 그리지 않음: ' + JSON.stringify(nodeOf(wf, 'UNETLoader')));
+  mock.state.fastUnet = false;
+  await page.click('#ai-connect');
+  await page.waitForFunction((f) => document.querySelector('#ai-models').textContent.includes('빠른 영상: ' + f), FAST);
+
+  // 꼼꼼하게를 고르면 파일이 있어도 원래대로 그린다
+  await page.click('#ai-speed [data-id="normal"]');
+  jobs = mock.state.prompts.length;
+  await page.click('#ai-go');
+  await waitText('#ai-status', /완료! 갤러리에 저장했습니다/, 30000);
+  await aiIdle();
+  wf = lastJob();
+  assert(mock.state.prompts.length === jobs + 1 && nodeOf(wf, 'KSampler')?.inputs.steps === 20 && !nodeOf(wf, 'LoraLoaderModelOnly'), '꼼꼼하게인데 빠른 구성으로 보냄');
+
+  // 그리는 지점을 직접 주는 기능(ManualSigmas)이 없는 옛 ComfyUI: 꼼꼼하게로 만들고 업데이트하라고 알린다
+  await page.click('#ai-speed [data-id="fast"]');
+  mock.state.oldComfy = true;
+  await page.click('#ai-connect');
+  await waitText('#ai-speed-hint', /ComfyUI를 최신으로 업데이트해 주세요/);
+  assert((await aiText('#ai-models')).includes('ManualSigmas'), '없는 기능 이름을 알려 주지 않음');
+  mock.state.oldComfy = false;
+  // 원래 영상 모델이 없을 때는 업데이트가 아니라 빠진 파일부터 넣으라고 안내한다 (12/20 실제 화면에서 잘못 안내하던 것)
+  mock.state.models = false;
+  await page.click('#ai-connect');
+  await waitText('#ai-speed-hint', /빠진 파일부터 넣어 주세요/);
+  mock.state.models = true;
+  mock.state.fast = false;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => !!document.querySelector('#ai-fast-missing'));
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+});
+
 await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱을 복사해 켜는 파일을 만든다', async () => {
   const win = path.join(ROOT, 'tools', 'windows');
   const py = (args, opts = {}) => spawnSync('python3', args, { encoding: 'utf8', timeout: 120000, ...opts });
@@ -2237,7 +2343,7 @@ await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱�
 
   // ② 설치 도구가 받는 모델이 앱이 찾는 모델과 같아야 한다 (이름·넣을 자리·주소)
   const listed = JSON.parse(py([path.join(win, 'setup.py'), '--print-models']).stdout);
-  const inApp = await page.evaluate(async () => { const m = await import('./src/engines/comfy-workflows.js'); return { video: m.WAN_FILES, image: m.KLEIN_FILES }; });
+  const inApp = await page.evaluate(async () => { const m = await import('./src/engines/comfy-workflows.js'); return { video: [...m.WAN_FILES, m.FAST_WAN_FILE], image: m.KLEIN_FILES }; });
   for (const group of ['video', 'image']) {
     assert(listed[group].length === inApp[group].length, `${group} 모델 개수가 앱과 다름`);
     for (const f of inApp[group]) {

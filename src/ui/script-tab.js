@@ -244,6 +244,7 @@ export function initScriptTab(root) {
       return;
     }
     ui.ctrl = new AbortController();
+    ui.lastError = null;
     const { signal } = ui.ctrl;
     setBusy(true);
     let cursor = Math.max(0, Number(startAt.value) || 0);
@@ -254,21 +255,47 @@ export function initScriptTab(root) {
       if (parsed.says && !(await ttsModelCached()) && !confirm(`목소리 모델(약 ${TTS_MODEL_MB}MB)을 처음 한 번 내려받습니다. 계속할까요?`)) return;
       const before = layout(state.shots).total;
       scenes.forEach((_, i) => ui.states.set(i, 'wait'));
-      for (at = 0; at < scenes.length; at++) {
-        const sc = scenes[at];
-        const tag = scenes.length > 1 ? `장면 ${at + 1}/${scenes.length} · ` : '';
-        let image = null;
-        if (sc.prompt) {
-          setState(at, 'draw');
-          status.textContent = `${tag}그림을 그리는 중…`;
-          image = await generateImage({
-            prompt: sc.prompt, styleId: style.value, sizeId: sizeIdForAspect(state.output.aspect), signal,
-            onStatus: (s) => { status.textContent = `${tag}${s}`; },
-            meta: { note: '대본 장면', scene: at + 1 },
+      // 그림(내 PC·무료 서버·브라우저 GPU)과 목소리(브라우저 CPU)는 서로 다른 장치가 만든다 → 두 줄로 동시에 만들고,
+      // 씬빌더에는 장면 순서대로 올린다. 전체 시간이 "그림 + 목소리"에서 "둘 중 긴 쪽"으로 준다.
+      // 한쪽이 장면 i에서 실패하면 두 줄 모두 장면 i부터는 시작하지 않는다(앞 장면은 끝까지 만들어 올린다).
+      const pics = scenes.map(() => null);
+      const voices = scenes.map(() => null);
+      const work = { limit: scenes.length, error: null, pic: '', voice: '' };
+      const paint = () => { status.textContent = [work.pic, work.voice].filter(Boolean).join(' · ') || status.textContent; };
+      const STOP = 'script-stop';
+      const chain = (job) => {
+        let prev = Promise.resolve();
+        return scenes.map((sc, i) => {
+          const p = prev.then(async () => {
+            if (i >= work.limit) throw Object.assign(new Error('앞에서 멈춤'), { name: STOP });
+            try { return await job(sc, i); } catch (e) {
+              if (e.name !== STOP && !work.error) { work.error = e; ui.lastError = e; work.limit = Math.min(work.limit, i); }
+              throw e;
+            }
           });
-          ui.thumbs.set(at, await thumbUrlById(image.id));
-        }
-        setState(at, 'voice');
+          p.catch(() => {}); // 기다리지 않게 된 장면의 실패가 따로 떠돌지 않게
+          prev = p;
+          return p;
+        });
+      };
+      const tagOf = (i) => (scenes.length > 1 ? `장면 ${i + 1}/${scenes.length} · ` : '');
+      const picJobs = chain(async (sc, i) => {
+        if (!sc.prompt) return null;
+        setState(i, 'draw');
+        work.pic = `${tagOf(i)}그림을 그리는 중…`;
+        paint();
+        const image = await generateImage({
+          prompt: sc.prompt, styleId: style.value, sizeId: sizeIdForAspect(state.output.aspect), signal,
+          onStatus: (st) => { work.pic = `${tagOf(i)}${st}`; paint(); },
+          meta: { note: '대본 장면', scene: i + 1 },
+        });
+        ui.thumbs.set(i, await thumbUrlById(image.id));
+        if (i === scenes.length - 1) work.pic = '';
+        if (ui.states.get(i) === 'draw') setState(i, 'voice');
+        return image;
+      });
+      const voiceJobs = chain(async (sc, i) => {
+        if (!sc.prompt && ui.states.get(i) === 'wait') setState(i, 'voice');
         const says = sc.lines.filter((l) => l.kind === 'say').length;
         const made = [];
         let k = 0;
@@ -276,14 +303,22 @@ export function initScriptTab(root) {
           if (line.kind === 'pause') { made.push({ line }); continue; }
           k++;
           const v = line.who ? voiceOf(line.who) : { voice: narrator.value, speed: Number(speed.value) };
-          status.textContent = `${tag}목소리 ${k}/${says} (${line.who ? line.who.name : '내레이션'})`;
+          const who = line.who ? line.who.name : '내레이션';
+          work.voice = `${tagOf(i)}목소리 ${k}/${says} (${who})`;
+          paint();
           const res = await narrate({
             text: line.text, voice: v.voice, speed: v.speed, signal,
-            onStatus: (s) => { status.textContent = `${tag}목소리 ${k}/${says} — ${s}`; },
+            onStatus: (st) => { work.voice = `${tagOf(i)}목소리 ${k}/${says} — ${st}`; paint(); },
           });
           made.push({ line, res });
         }
-        cursor = await commit(sc, at, image, made, cursor);
+        if (i === scenes.length - 1) work.voice = '';
+        return made;
+      });
+      for (at = 0; at < scenes.length; at++) {
+        pics[at] = await picJobs[at];
+        voices[at] = await voiceJobs[at];
+        cursor = await commit(scenes[at], at, pics[at], voices[at], cursor);
         setState(at, 'done');
         finished++;
       }
@@ -296,7 +331,9 @@ export function initScriptTab(root) {
       openBtn.hidden = false;
       const total = layout(state.shots).total;
       if (!parsed.pictures && cursor > total + 0.05) toast(`대본이 영상보다 ${fmtTime(cursor - total)} 깁니다. 영상이 끝난 뒤의 말은 들리지 않으니 샷을 더 넣거나 길이를 늘려 주세요.`, 'warn', 9000);
-    } catch (e) {
+    } catch (err) {
+      // 한 줄이 멈춘 표시(STOP)로 끝났으면 다른 줄의 진짜 원인을 보인다
+      const e = err?.name === 'script-stop' && ui.lastError ? ui.lastError : err;
       const stopped = e.name === 'AbortError';
       if (at < scenes.length) ui.states.set(at, 'fail');
       // 끝난 장면은 씬빌더에 남기고, 대본 칸에는 아직 못 만든 부분만 남긴다 → 다시 누르면 이어서 만든다
@@ -312,6 +349,7 @@ export function initScriptTab(root) {
       status.textContent = (stopped ? '멈췄습니다.' : `만들다 멈췄습니다: ${e.message}`) + kept;
       if (!stopped) { console.warn('[script]', e); toast(e.message, 'error', 8000); }
     } finally {
+      ui.ctrl?.abort(); // 실패·멈춤으로 끝났을 때 다른 줄에서 아직 돌던 그림·목소리를 멈춘다(다 끝났으면 아무 일도 없다)
       ui.ctrl = null;
       setBusy(false);
     }

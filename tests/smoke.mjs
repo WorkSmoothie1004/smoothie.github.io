@@ -112,7 +112,13 @@ const sentPrompt = () => decodeURIComponent(new URL(poll.requested).pathname).re
 const cardCount = (sel) => page.locator(`${sel} .card:not(.card-skeleton)`).count();
 // 브라우저 내장 번역기(Chrome Translator)와 같은 모양의 모의 객체. window.__translate 를 넣으면 그 답을 쓴다.
 const mockTranslator = () => page.evaluate(() => {
-  window.Translator = { availability: async () => 'available', create: async () => ({ translate: async (text) => (window.__lastTranslated = text, window.__translate?.(text) || 'A small boat on the sea at sunset') }) };
+  // window.__translateDelay(ms)를 넣으면 그만큼 걸리는 번역기가 되고, window.__translateLog 에 언제 옮겼는지 남긴다
+  window.Translator = { availability: async () => 'available', create: async () => ({ translate: async (text) => {
+    const t0 = Date.now();
+    if (window.__translateDelay) await new Promise((r) => setTimeout(r, window.__translateDelay));
+    window.__translateLog?.push({ text, t0, t1: Date.now() });
+    return (window.__lastTranslated = text, window.__translate?.(text) || 'A small boat on the sea at sunset');
+  } }) };
 });
 
 await step('앱이 오류 없이 열린다', async () => {
@@ -1999,6 +2005,76 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
   await page.waitForFunction(() => window.__smoothie.stage.mode === 'scene');
 });
 
+await step('대본: 다음 장면의 설명은 앞 장면을 그리는 동안 미리 영어로 옮겨 두고, 보내는 프롬프트는 그대로다 (모의 번역기·모의 서버)', async () => {
+  await resetShots();
+  await resetCaptions();
+  await resetAudio();
+  const body = Buffer.from(await page.evaluate(async () => {
+    const c = new OffscreenCanvas(320, 180);
+    const x = c.getContext('2d');
+    x.fillStyle = '#3a6040'; x.fillRect(0, 0, 320, 180);
+    return Array.from(new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer()));
+  }));
+  const asked = [];
+  const route = async (r) => {
+    const t0 = Date.now();
+    await new Promise((ok) => setTimeout(ok, 900)); // 그림 한 장에 0.9초 걸리는 서버
+    asked.push({ prompt: decodeURIComponent(new URL(r.request().url()).pathname).replace(/^\/prompt\//, ''), t0, t1: Date.now() });
+    return r.fulfill({ status: 200, headers: { 'access-control-allow-origin': '*', 'content-type': 'image/png' }, body });
+  };
+  await page.route(CLOUD_URL, route);
+  const TR = { '보름달 아래 바닷가 등대': 'A lighthouse on the beach under a full moon', '새벽 안개 속 기차역 승강장': 'A train platform in the dawn fog', '해 질 녘 갈대밭을 걷는 고양이': 'A cat walking through reeds at sunset' };
+  await setTranslations(TR);
+  const engineBefore = await page.evaluate(async () => {
+    const { state } = await import('./src/state.js');
+    const e = state.engine;
+    state.engine = 'cloud';
+    window.__translateDelay = 600; // 번역 한 번에 0.6초
+    window.__translateLog = [];
+    return e;
+  });
+  await page.click('.tabs button[data-tab=script]');
+  await page.selectOption('#script-style', 'watercolor');
+  await page.fill('#script-text', Object.keys(TR).map((k) => `# ${k}\n(쉼 1)`).join('\n\n'));
+  await page.waitForFunction(() => /장면 3개/.test(document.querySelector('#script-summary').textContent));
+  await page.click('#script-make'); // 말이 없으니 목소리 모델을 묻지 않는다
+  await scriptStatus(/한 편을 씬빌더에 올렸습니다 — 장면 3개/);
+  const log = await page.evaluate(() => window.__translateLog.splice(0));
+  assert(log.length === 3 && log.map((t) => t.text).join('|') === Object.keys(TR).join('|'), '장면 설명을 차례로 한 번씩 옮기지 않음: ' + JSON.stringify(log.map((t) => t.text)));
+  assert(asked.length === 3, '그림을 그린 횟수가 3이 아님: ' + asked.length);
+  // 둘째·셋째 장면은 앞 장면의 그림이 끝나기 전에 이미 옮기기 시작한다(예전에는 앞 그림이 끝난 뒤에 옮겼다)
+  assert(log[1].t0 < asked[0].t1 && log[2].t0 < asked[1].t1, '다음 장면의 번역을 앞 장면을 그리는 동안 하지 않음: ' + JSON.stringify({ log: log.map((t) => [t.t0, t.t1]), pics: asked.map((a) => [a.t0, a.t1]) }));
+  // 보낸 프롬프트는 미리 옮기지 않고 바로 그릴 때와 같다(번역 + 그림체)
+  const direct = await page.evaluate(async (texts) => {
+    const { prepareImagePrompt } = await import('./src/ui/image-tab.js');
+    return Promise.all(texts.map(async (t) => (await prepareImagePrompt({ prompt: t, styleId: 'watercolor' })).fullPrompt));
+  }, Object.keys(TR));
+  assert(asked.map((a) => a.prompt).join('|') === direct.join('|') && Object.values(TR).every((en, i) => asked[i].prompt.startsWith(en + ', ')), '미리 옮겨 보낸 프롬프트가 바로 그릴 때와 다름: ' + JSON.stringify({ sent: asked.map((a) => a.prompt), direct }));
+  // 미리 해 둔 준비가 다른 프롬프트의 것이면 쓰지 않고 그 자리에서 다시 옮긴다
+  await page.evaluate(async () => {
+    const { generateImage, prepareImagePrompt } = await import('./src/ui/image-tab.js');
+    await generateImage({ prompt: '보름달 아래 바닷가 등대', styleId: 'none', prepared: prepareImagePrompt({ prompt: '새벽 안개 속 기차역 승강장', styleId: 'none' }) });
+  });
+  assert(asked.length === 4 && asked[3].prompt === TR['보름달 아래 바닷가 등대'], '다른 프롬프트의 준비를 그대로 씀: ' + asked[3]?.prompt);
+  // 뒷정리
+  await page.unroute(CLOUD_URL, route);
+  await page.selectOption('#script-style', 'none');
+  await page.fill('#script-text', '');
+  await page.evaluate(async (e) => {
+    const { state, saveState } = await import('./src/state.js');
+    state.engine = e;
+    saveState();
+    window.__translateDelay = 0;
+    window.__translateLog = undefined;
+    window.__translate = undefined;
+    localStorage.removeItem('smoothie:script:v1');
+  }, engineBefore);
+  await resetShots();
+  await resetCaptions();
+  await resetAudio();
+  await page.click('.tabs button[data-tab=scene]');
+});
+
 await step('씬빌더: 장면 그림만 다시 그려도 그 샷의 길이·카메라·자막은 그대로 남는다 (모의 서버)', async () => {
   await resetShots();
   await resetCaptions();
@@ -2364,6 +2440,79 @@ await step('AI 영상: 영상 풀기 — 작은 VAE가 있으면 마지막 풀�
   mock.state.tae = false;
   await page.click('#ai-connect');
   await page.waitForFunction(() => !!document.querySelector('#ai-tae-missing'));
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+});
+
+await step('AI 영상: 꼼꼼하게 건너뛰기 — 꼼꼼하게로 만들 때만 EasyCache를 넣고, 끄거나 옛 ComfyUI면 넣지 않는다', async () => {
+  await aiReady();
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  await page.fill('#ai-prompt', '소녀가 손을 흔든다');
+  await page.click('#ai-size [data-id="land-s"]');
+  await page.click('#ai-length [data-id="49"]');
+  if (await page.isChecked('#ai-draft')) await page.uncheck('#ai-draft');
+  const run = async () => {
+    const jobs = mock.state.prompts.length;
+    await page.click('#ai-go');
+    await waitText('#ai-status', /완료! 갤러리에 저장했습니다/, 30000);
+    await aiIdle();
+    assert(mock.state.prompts.length === jobs + 1, '작업을 한 번만 보내야 함');
+    return lastJob();
+  };
+  const metaNow = () => page.evaluate(async () => (await (await import('./src/lib/assets.js')).listAssets()).find((a) => a.kind === 'video' && a.meta?.engine === 'comfy')?.meta);
+  const cacheOf = (wf) => Object.entries(wf).find(([, n]) => n.class_type === 'EasyCache');
+  const boxShown = () => page.isVisible('#ai-cache-box');
+
+  // 빠른 영상 파일이 있고 빠르게를 고르면 건너뛰기 칸은 보이지 않는다(3번 그리기에는 건너뛸 단계가 없다)
+  mock.state.fast = true;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => /빠른 영상: /.test(document.querySelector('#ai-models').textContent));
+  await page.click('#ai-speed [data-id="fast"]');
+  assert(!(await boxShown()), '빠르게인데 건너뛰기 칸이 보임');
+  let wf = await run();
+  assert(!cacheOf(wf) && nodeOf(wf, 'SamplerCustomAdvanced'), '빠르게(3번)에 EasyCache를 넣음');
+
+  // 꼼꼼하게: 결과가 조금 달라지므로 기본은 꺼져 있다 → 모든 단계를 그린다
+  await page.click('#ai-speed [data-id="normal"]');
+  assert(await boxShown(), '꼼꼼하게인데 건너뛰기 칸이 보이지 않음');
+  assert(!(await page.isChecked('#ai-cache')), '건너뛰기가 기본으로 켜져 있음');
+  assert(/모든 단계를 다 그립니다/.test(await aiText('#ai-cache-hint')), '꺼져 있을 때의 안내가 없음');
+  wf = await run();
+  assert(!cacheOf(wf) && nodeOf(wf, 'KSampler').inputs.model[0] === Object.entries(wf).find(([, n]) => n.class_type === 'ModelSamplingSD3')[0], '끈 상태인데 EasyCache를 넣음');
+  assert((await metaNow())?.cache === 'off', '만든 영상에 건너뛰지 않은 기록이 없음');
+
+  // 켜면 그리는 모델 앞에 EasyCache를 끼운다(ComfyUI 기본값 그대로). 고른 것은 저장된다
+  await page.check('#ai-cache');
+  assert(!(await page.locator('#ai-cache-hint').getAttribute('class')).includes('warn'), '기능이 있는데 경고로 보임');
+  wf = await run();
+  const [cid, cnode] = cacheOf(wf) || [];
+  const sampler = nodeOf(wf, 'KSampler');
+  assert(cnode && sampler.inputs.model[0] === cid && wf[cnode.inputs.model[0]]?.class_type === 'ModelSamplingSD3', 'EasyCache가 그리는 모델 앞에 끼워지지 않음: ' + JSON.stringify(wf));
+  assert(cnode.inputs.reuse_threshold === 0.2 && cnode.inputs.start_percent === 0.15 && cnode.inputs.end_percent === 0.95 && cnode.inputs.verbose === false, 'EasyCache 값이 ComfyUI 기본값과 다름: ' + JSON.stringify(cnode.inputs));
+  assert(sampler.inputs.steps === 20 && sampler.inputs.cfg === 5, '꼼꼼하게의 그리는 횟수·CFG가 바뀜: ' + JSON.stringify(sampler.inputs));
+  assert((await metaNow())?.cache === 'easy', '만든 영상에 건너뛰기 기록이 없음');
+  assert((await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}').cache)) === true, '건너뛰기를 켠 것을 저장하지 않음');
+
+  // 빠르게를 골랐어도 빠른 영상 파일이 없으면 꼼꼼하게로 만드니 건너뛰기 칸이 보이고, 실제로 넣는다
+  mock.state.fast = false;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => !!document.querySelector('#ai-fast-missing'));
+  await page.click('#ai-speed [data-id="fast"]');
+  assert(await boxShown(), '빠른 영상 파일이 없는데 건너뛰기 칸이 숨음');
+  wf = await run();
+  assert(cacheOf(wf) && nodeOf(wf, 'KSampler'), '꼼꼼하게로 대신 만들 때 EasyCache를 넣지 않음');
+
+  // 옛 ComfyUI(EasyCache 없음): 알리고, 넣지 않는다
+  mock.state.oldComfy = true;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => /업데이트하면 쓸 수 있습니다/.test(document.querySelector('#ai-cache-hint').textContent));
+  assert((await page.locator('#ai-cache-hint').getAttribute('class')).includes('warn'), '옛 ComfyUI 안내가 경고로 보이지 않음');
+  wf = await run();
+  assert(!cacheOf(wf), '옛 ComfyUI에 EasyCache를 보냄');
+
+  mock.state.oldComfy = false;
+  await page.click('#ai-connect');
+  await page.waitForFunction(() => !/업데이트하면 쓸 수 있습니다/.test(document.querySelector('#ai-cache-hint').textContent));
+  await page.uncheck('#ai-cache'); // 기본값(끔)으로 되돌린다
   await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
 });
 

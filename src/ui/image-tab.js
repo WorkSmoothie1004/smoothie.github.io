@@ -46,18 +46,41 @@ const ENGINES = { cloud: cloudEngine, local: localEngine, comfy: comfyEngine };
  * 그렇지 않은 엔진에는 생김새 설명만 붙인다.
  * engineId·width·height 를 주면 화면에서 고른 엔진·화면비 대신 그것을 쓴다. meta 는 갤러리 기록에 더할 값.
  */
-export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9', seed = randomSeed(), signal, onStatus, onTranslated, engineId = state.engine, width = 0, height = 0, meta: extra = {} }) {
-  const style = STYLES.find((s) => s.id === styleId) || STYLES[0];
+export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9', seed = randomSeed(), signal, onStatus, onTranslated, engineId = state.engine, width = 0, height = 0, meta: extra = {}, prepared = null }) {
   const engine = ENGINES[engineId] || cloudEngine;
   const size = width && height ? { width, height } : engine.id === 'local' ? { width: 512, height: 512 } : IMAGE_SIZES.find((s) => s.id === sizeId) || IMAGE_SIZES[0];
-  let fullPrompt;
-  let refs = [];
-  let cast = null;
+  // 미리 해 둔 준비(번역·기준 그림)는 같은 프롬프트·스타일·엔진일 때만 쓴다. 아니면 지금 한다.
+  let prep = prepared ? await prepared : null;
+  if (!prep || prep.prompt !== prompt || prep.styleId !== (STYLES.find((s) => s.id === styleId) || STYLES[0]).id || prep.engineId !== engine.id) {
+    prep = await prepareImagePrompt({ prompt, styleId, engineId, signal, onStatus, onTranslated });
+  }
+  const { fullPrompt, refs, cast } = prep;
+  if (prep.promptEn) extra = { promptEn: prep.promptEn, ...extra };
+  const blob = await engine.generate({ prompt: fullPrompt, width: size.width, height: size.height, seed, signal, onStatus, refs });
+  const meta = { prompt, style: prep.styleId, seed, engine: engine.id, source: 'generated', ...extra };
+  if (cast) {
+    meta.promptEn = cast.prompt;
+    meta.cast = cast.cast.map((c) => c.name);
+    meta.castMode = cast.reference ? 'reference' : 'describe'; // 기준 그림을 보고 그렸는지, 설명만 보냈는지
+  }
+  return addImageAsset(blob, meta);
+}
+
+/**
+ * 그리기 전 준비만 한다: 캐릭터 기준 그림 고르기, 한국어 → 영어 번역, 스타일 붙이기.
+ * 결과를 generateImage({ prepared }) 로 넘기면 그때 다시 하지 않는다 — 대본 탭이 앞 장면을 그리는 동안
+ * 다음 장면의 번역을 미리 해 두는 데 쓴다. 엔진에 보내는 프롬프트는 바로 그릴 때와 같다.
+ */
+export async function prepareImagePrompt({ prompt, styleId = 'none', engineId = state.engine, signal, onStatus, onTranslated }) {
+  const style = STYLES.find((s) => s.id === styleId) || STYLES[0];
+  const engine = ENGINES[engineId] || cloudEngine;
+  const prep = { prompt, styleId: style.id, engineId: engine.id, fullPrompt: prompt, refs: [], cast: null, promptEn: null };
   if (findMentions(prompt).length) {
     const reference = !!(await engine.referenceReady?.({ signal, onStatus }));
-    cast = await castPrompt(prompt, { reference, translate: state.translate, style: style.suffix, signal, onStatus });
-    fullPrompt = cast.prompt;
-    refs = cast.refs;
+    const cast = await castPrompt(prompt, { reference, translate: state.translate, style: style.suffix, signal, onStatus });
+    prep.cast = cast;
+    prep.fullPrompt = cast.prompt;
+    prep.refs = cast.refs;
     onTranslated?.({ text: cast.prompt, via: cast.translation?.via === 'failed' ? 'failed' : 'cast' });
   } else {
     let promptEn = prompt;
@@ -66,17 +89,10 @@ export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9',
       promptEn = tr.text;
       onTranslated?.(tr);
     }
-    fullPrompt = style.suffix ? `${promptEn}, ${style.suffix}` : promptEn;
-    if (promptEn !== prompt) extra = { promptEn, ...extra };
+    prep.fullPrompt = style.suffix ? `${promptEn}, ${style.suffix}` : promptEn;
+    if (promptEn !== prompt) prep.promptEn = promptEn;
   }
-  const blob = await engine.generate({ prompt: fullPrompt, width: size.width, height: size.height, seed, signal, onStatus, refs });
-  const meta = { prompt, style: style.id, seed, engine: engine.id, source: 'generated', ...extra };
-  if (cast) {
-    meta.promptEn = cast.prompt;
-    meta.cast = cast.cast.map((c) => c.name);
-    meta.castMode = cast.reference ? 'reference' : 'describe'; // 기준 그림을 보고 그렸는지, 설명만 보냈는지
-  }
-  return addImageAsset(blob, meta);
+  return prep;
 }
 
 /** 번역 결과를 한 줄로 보여 주는 문구 */

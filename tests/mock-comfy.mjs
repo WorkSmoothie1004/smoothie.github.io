@@ -77,6 +77,7 @@ export function startMockComfy() {
       SamplerCustomAdvanced: { input: { required: { noise: ['NOISE', {}], guider: ['GUIDER', {}], sampler: ['SAMPLER', {}], sigmas: ['SIGMAS', {}], latent_image: ['LATENT', {}] } } },
       ...(state.oldComfy ? {} : {
         ManualSigmas: { input: { required: { sigmas: ['STRING', {}] } } },
+        EasyCache: { input: { required: { model: ['MODEL', {}], reuse_threshold: ['FLOAT', {}], start_percent: ['FLOAT', {}], end_percent: ['FLOAT', {}], verbose: ['BOOLEAN', {}] } } },
         ReferenceLatent: { input: { required: { conditioning: ['CONDITIONING', {}] }, optional: { latent: ['LATENT', {}] } } },
         Flux2Scheduler: { input: { required: { steps: ['INT', {}], width: ['INT', {}], height: ['INT', {}] } } },
         EmptyFlux2LatentImage: { input: { required: { width: ['INT', {}], height: ['INT', {}], batch_size: ['INT', {}] } } },

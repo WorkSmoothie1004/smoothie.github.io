@@ -10,7 +10,7 @@ import { sleep, uid, bus } from '../lib/util.js';
 const KEY = 'smoothie:comfy:v1';
 export const DEFAULT_URL = 'http://127.0.0.1:8188';
 const NODE_CLASSES = ['CheckpointLoaderSimple', 'UNETLoader', 'UnetLoaderGGUF', 'CLIPLoader', 'VAELoader', 'Wan22ImageToVideoLatent', 'CreateVideo', 'SaveVideo', 'RepeatImageBatch', 'ReferenceLatent', 'Flux2Scheduler', 'EmptyFlux2LatentImage',
-  'LoraLoaderModelOnly', 'RandomNoise', 'CFGGuider', 'KSamplerSelect', 'ManualSigmas', 'SamplerCustomAdvanced'];
+  'LoraLoaderModelOnly', 'RandomNoise', 'CFGGuider', 'KSamplerSelect', 'ManualSigmas', 'SamplerCustomAdvanced', 'EasyCache'];
 const VIDEO_EXT = /\.(mp4|webm|mov|mkv|m4v)$/i;
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
 

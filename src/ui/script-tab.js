@@ -8,7 +8,7 @@ import { narrate, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_MODEL_MB, TTS_LICE
 import { newShot, newTrack, newCaption, layout } from '../video/timeline.js';
 import { state, ASPECTS, touchShots, touchAudio, touchCaptions, touchOutput } from '../state.js';
 import { thumbUrlById } from '../lib/assets.js';
-import { generateImage, STYLES, sizeIdForAspect } from './image-tab.js';
+import { generateImage, prepareImagePrompt, STYLES, sizeIdForAspect } from './image-tab.js';
 import { addNarrationAsset } from './cards.js';
 import { SHOT_MAX } from './scene-tab.js';
 import { stage } from './stage.js';
@@ -279,13 +279,28 @@ export function initScriptTab(root) {
         });
       };
       const tagOf = (i) => (scenes.length > 1 ? `장면 ${i + 1}/${scenes.length} · ` : '');
+      // 장면 설명의 번역(과 캐릭터 기준 그림 고르기)은 그림 줄보다 앞서 차례로 해 둔다: 장면 i를 그리는 동안 장면 i+1을 옮긴다.
+      // 그림 줄이 그 장면에 닿았는데 아직 옮기는 중이면 그때만 그 안내를 보인다.
+      const prepNote = scenes.map(() => '');
+      let picAt = -1;
+      const preps = chain(async (sc, i) => {
+        if (!sc.prompt) return null;
+        const prep = await prepareImagePrompt({
+          prompt: sc.prompt, styleId: style.value, signal,
+          onStatus: (st) => { prepNote[i] = st; if (picAt === i) { work.pic = `${tagOf(i)}${st}`; paint(); } },
+        });
+        prepNote[i] = '';
+        return prep;
+      });
       const picJobs = chain(async (sc, i) => {
         if (!sc.prompt) return null;
         setState(i, 'draw');
-        work.pic = `${tagOf(i)}그림을 그리는 중…`;
+        picAt = i;
+        work.pic = `${tagOf(i)}${prepNote[i] || '그림을 그리는 중…'}`;
         paint();
         const image = await generateImage({
           prompt: sc.prompt, styleId: style.value, sizeId: sizeIdForAspect(state.output.aspect), signal,
+          prepared: preps[i],
           onStatus: (st) => { work.pic = `${tagOf(i)}${st}`; paint(); },
           meta: { note: '대본 장면', scene: i + 1 },
         });

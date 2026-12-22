@@ -63,7 +63,7 @@ CHOICES = {
     'image': ['image'],
     'none': [],
 }
-APP_PARTS = ['index.html', 'assets', 'src', 'vendor']
+APP_PARTS = ['index.html', 'coi-sw.js', 'assets', 'src', 'vendor']
 RETRIES = 8
 
 

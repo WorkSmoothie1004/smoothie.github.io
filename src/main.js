@@ -10,9 +10,14 @@ import { initCharacterTab } from './ui/character-tab.js';
 import { initSceneTab } from './ui/scene-tab.js';
 import { initScriptTab } from './ui/script-tab.js';
 import { initGalleryTab } from './ui/gallery-tab.js';
+import { ensureIsolation } from './lib/isolation.js';
 
-export const VERSION = '0.14.0';
+export const VERSION = '0.15.0';
 const TABS = ['image', 'character', 'script', 'video', 'ai', 'scene', 'gallery'];
+
+// 여러 스레드로 돌 수 있게 교차 출처 격리를 켠다. 처음 한 번 새로 고칠 때는 앱을 그리지 않고 기다린다.
+const isolation = await ensureIsolation();
+if (isolation === 'reloading') await new Promise(() => {});
 
 loadState();
 
@@ -66,4 +71,4 @@ $('#app-version').textContent = `v${VERSION}`;
 showTab(location.hash.slice(1) || 'image');
 
 // 디버깅·자동 테스트용
-window.__smoothie = { stage, state, bus, VERSION };
+window.__smoothie = { stage, state, bus, VERSION, isolation };

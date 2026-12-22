@@ -11,7 +11,11 @@ const MIME = {
   '.svg': 'image/svg+xml', '.wasm': 'application/wasm', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
 };
 
-export function startServer(port = 0) {
+// 교차 출처 격리 머리글: 사이트를 GitHub Pages에 올리면 coi-sw.js(서비스 워커)가 붙여 주는 것과 같다.
+// isolate: false 로 켜면 머리글 없이 내준다(GitHub Pages처럼 — 서비스 워커가 붙이는지 점검할 때).
+export const ISOLATION_HEADERS = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'credentialless' };
+
+export function startServer(port = 0, { isolate = true } = {}) {
   const server = http.createServer(async (req, res) => {
     try {
       let rel = decodeURIComponent(new URL(req.url, 'http://x').pathname);
@@ -19,7 +23,7 @@ export function startServer(port = 0) {
       const file = path.join(ROOT, rel);
       if (!file.startsWith(ROOT)) throw new Error('forbidden');
       await stat(file);
-      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+      res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store', ...(isolate ? ISOLATION_HEADERS : {}) });
       res.end(await readFile(file));
     } catch {
       res.writeHead(404, { 'content-type': 'text/plain' });

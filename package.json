@@ -1,6 +1,6 @@
 {
   "name": "smoothie-studio",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "private": true,
   "type": "module",
   "description": "무료 브라우저 AI 이미지·영상 생성 스튜디오 (빌드 과정 없는 정적 사이트)",

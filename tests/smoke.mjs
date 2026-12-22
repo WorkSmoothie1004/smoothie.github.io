@@ -4,7 +4,7 @@
 //   node tests/smoke.mjs --comfy=http://127.0.0.1:8188
 //                                   내 PC에 켜 둔 진짜 ComfyUI로 연결 시험까지 점검 (앱을 8080 포트로 띄운다.
 //                                   ComfyUI는 `--enable-cors-header http://127.0.0.1:8080` 으로 켜 둘 것)
-import { startServer } from './server.mjs';
+import { startServer, ISOLATION_HEADERS } from './server.mjs';
 import { startMockComfy } from './mock-comfy.mjs';
 import { createRequire } from 'node:module';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -1383,7 +1383,7 @@ await step('씬빌더: 글을 적으면 내레이션(목소리)을 만들어 멈
   assert(pure.problems[0] === '읽어 줄 글을 적어 주세요' && pure.problems[1] === pure.problems[0] && /1501자/.test(pure.problems[2]) && pure.problems[3] === '', '글 검사가 예상과 다름: ' + JSON.stringify(pure.problems));
 
   // 가짜 워커를 끼우고 새로 연다 (워커는 한 번 만들면 계속 쓰기 때문)
-  await page.route(TTS_WORKER, (r) => r.fulfill({ contentType: 'text/javascript', body: MOCK_TTS_WORKER }));
+  await page.route(TTS_WORKER, (r) => r.fulfill({ contentType: 'text/javascript', headers: ISOLATION_HEADERS, body: MOCK_TTS_WORKER }));
   await page.reload({ waitUntil: 'load' });
   await page.waitForFunction(() => window.__smoothie?.state);
   await mockTranslator();
@@ -1841,7 +1841,7 @@ await step('대본: 장면 그림·캐릭터 목소리·자막을 한꺼번에 �
     return { chars: localStorage.getItem(key), engine: state.engine, aspect: state.output.aspect };
   }, CHAR_KEY);
   await page.route(CLOUD_URL, scriptCloud);
-  await page.route(TTS_WORKER, (r) => r.fulfill({ contentType: 'text/javascript', body: MOCK_TTS_SCRIPT }));
+  await page.route(TTS_WORKER, (r) => r.fulfill({ contentType: 'text/javascript', headers: ISOLATION_HEADERS, body: MOCK_TTS_SCRIPT }));
   await page.evaluate((key) => { localStorage.removeItem(key); localStorage.removeItem('smoothie:script:v1'); }, CHAR_KEY);
   await page.reload({ waitUntil: 'load' });
   await page.waitForFunction(() => window.__smoothie?.state);
@@ -2443,6 +2443,63 @@ await step('AI 영상: 영상 풀기 — 작은 VAE가 있으면 마지막 풀�
   await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
 });
 
+await step('여러 스레드: 머리글을 못 고치는 곳(GitHub Pages)에서는 서비스 워커로 격리하고 다른 사이트 요청은 건드리지 않는다. 서비스 워커를 못 쓰면 새로 고치지 않고 그대로 돈다', async () => {
+  // 점검 서버는 머리글을 주므로 처음부터 격리돼 있고, 서비스 워커를 설치하지 않는다
+  assert(await page.evaluate(() => self.crossOriginIsolated && window.__smoothie.isolation === 'isolated' && !navigator.serviceWorker.controller), '점검 서버(머리글 있음)에서 격리되지 않았거나 서비스 워커를 설치함');
+  const plain = await startServer(0, { isolate: false }); // GitHub Pages처럼 머리글 없이 내주는 서버
+  // 새 문서가 열릴 때마다 센다(주소의 # 만 바뀌는 것은 세지 않는다)
+  const opened = async (c) => c.addInitScript(() => sessionStorage.setItem('__opens', String(Number(sessionStorage.getItem('__opens') || 0) + 1)));
+  const opens = (p) => p.evaluate(() => Number(sessionStorage.getItem('__opens') || 0));
+  try {
+    const ctxSw = await browser.newContext();
+    await opened(ctxSw);
+    try {
+      const p = await ctxSw.newPage();
+      const errs = [];
+      p.on('pageerror', (e) => errs.push(e.message));
+      await p.goto(plain.url);
+      await p.waitForFunction(() => window.__smoothie?.VERSION && self.crossOriginIsolated, null, { timeout: 20000 });
+      assert((await opens(p)) === 2, `처음 열 때 한 번만 새로 고쳐야 하는데 ${(await opens(p)) - 1}번 새로 고침`);
+      assert(await p.evaluate(() => window.__smoothie.isolation === 'isolated' && !!navigator.serviceWorker.controller && typeof SharedArrayBuffer === 'function'), '서비스 워커로 격리되지 않음');
+      // 다시 열면 바로 격리돼 있다(더 새로 고치지 않는다)
+      await p.reload();
+      await p.waitForFunction(() => window.__smoothie?.VERSION, null, { timeout: 20000 });
+      await p.waitForTimeout(500);
+      assert((await opens(p)) === 3 && await p.evaluate(() => self.crossOriginIsolated), `다시 열 때 또 새로 고침(열린 문서 ${await opens(p)}개) 또는 격리되지 않음`);
+      // 이 사이트의 파일은 서비스 워커가 내주고, 다른 사이트(다른 포트의 서버) 요청은 손대지 않는다
+      const [own] = await Promise.all([
+        p.waitForResponse((r) => r.url().endsWith('/src/engines/tts-text.js')),
+        p.evaluate(() => fetch('./src/engines/tts-text.js').then((r) => r.text())),
+      ]);
+      assert(own.fromServiceWorker(), '이 사이트 파일을 서비스 워커가 내주지 않음');
+      const other = `${url}index.html`;
+      const [ext] = await Promise.all([
+        p.waitForResponse((r) => r.url() === other),
+        p.evaluate((u) => fetch(u, { mode: 'no-cors' }).then(() => true), other),
+      ]);
+      assert(!ext.fromServiceWorker(), '다른 사이트 요청을 서비스 워커가 가로챔');
+      assert(!errs.length, '페이지 오류: ' + errs.join(' / '));
+    } finally {
+      await ctxSw.close();
+    }
+    // 서비스 워커를 못 쓰는 브라우저(사생활 보호 창 등): 한 번만 열고, 스레드 하나로 그대로 돈다
+    const ctxNo = await browser.newContext({ serviceWorkers: 'block' });
+    await opened(ctxNo);
+    try {
+      const p = await ctxNo.newPage();
+      await p.goto(plain.url);
+      await p.waitForFunction(() => window.__smoothie?.VERSION, null, { timeout: 20000 });
+      await p.waitForTimeout(1000);
+      const how = await p.evaluate(() => ({ iso: self.crossOriginIsolated, result: window.__smoothie.isolation }));
+      assert((await opens(p)) === 1 && !how.iso && ['failed', 'unsupported'].includes(how.result), `서비스 워커 없이: 열린 문서 ${await opens(p)}개, ${JSON.stringify(how)}`);
+    } finally {
+      await ctxNo.close();
+    }
+  } finally {
+    plain.server.close();
+  }
+});
+
 await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱을 복사해 켜는 파일을 만든다', async () => {
   const win = path.join(ROOT, 'tools', 'windows');
   const py = (args, opts = {}) => spawnSync('python3', args, { encoding: 'utf8', timeout: 120000, ...opts });
@@ -2573,6 +2630,10 @@ await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱�
     await page2.route((u) => !/^http:\/\/127\.0\.0\.1/.test(u.href), (r) => r.abort());
     await page2.goto(appUrl);
     await page2.waitForFunction(() => window.__smoothie?.VERSION, null, { timeout: 20000 });
+    const iso = await fetch(appUrl);
+    await iso.arrayBuffer();
+    assert(iso.headers.get('cross-origin-opener-policy') === 'same-origin' && iso.headers.get('cross-origin-embedder-policy') === 'credentialless', '앱 서버가 교차 출처 격리 머리글을 주지 않음');
+    assert(await page2.evaluate(() => self.crossOriginIsolated && window.__smoothie.isolation === 'isolated'), '설치판 앱이 격리되지 않음(여러 스레드를 못 씀)');
     assert(await page2.evaluate(() => window.__smoothie.VERSION) === await page.evaluate(() => window.__smoothie.VERSION), '복사된 앱의 버전이 다름');
     assert(!pageErrors.length, `복사된 앱에서 오류: ${pageErrors.join(' | ')}`);
   } finally {

@@ -41,6 +41,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
+        # 교차 출처 격리: 목소리·AI 확대·깊이를 여러 스레드로 돌리려면 필요하다(앱의 coi-sw.js 설명 참고)
+        self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+        self.send_header('Cross-Origin-Embedder-Policy', 'credentialless')
         super().end_headers()
 
     def send_head(self):  # 앱 폴더에 함께 있는 이 서버 파일(.py)은 내주지 않는다

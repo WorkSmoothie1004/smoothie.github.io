@@ -40,6 +40,7 @@ npm start            # http://127.0.0.1:8080
   `--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist`
 - WebGPU가 필요하면 `--enable-unsafe-webgpu --enable-features=Vulkan --use-vulkan=swiftshader`를 더한다. 이 가상 GPU는 `shader-f16`이 없어서 fp16 모델(SD-Turbo 등)은 돌지 않는다.
 - 외부 요청은 `proxy: { server: process.env.HTTPS_PROXY, bypass: '127.0.0.1,localhost' }`로 보낸다.
+- 점검 서버(`tests/server.mjs`)는 교차 출처 격리 머리글(`ISOLATION_HEADERS`)을 붙여 내준다 → 점검 페이지는 처음부터 격리돼 서비스 워커를 설치하지 않고, `page.route`가 그대로 듣는다. 격리된 페이지의 **워커 파일**은 머리글이 없으면 막히므로(`ERR_BLOCKED_BY_RESPONSE`) 가짜 워커를 `route.fulfill`로 줄 때 `headers: ISOLATION_HEADERS`를 넣는다. 서비스 워커 길은 `startServer(0, { isolate: false })`로 머리글 없는 서버를 따로 띄워 새 context에서 본다. Playwright의 `serviceWorkers: 'block'`은 `register()`를 아무것도 없이 끝낸다(앱이 그래도 떠야 한다). 저절로 새로 고친 횟수는 `addInitScript`로 새 문서마다 세고(`framenavigated`는 `#` 바뀜도 센다), 서비스 워커가 내준 응답인지는 `response.fromServiceWorker()`로 본다.
 - 무료 이미지 서버는 개발 환경에서 거의 항상 제한(402)에 걸린다. 점검은 모의 응답(`page.route`)으로 한다.
 - 브라우저 안에서는 `window.__smoothie`로 `stage`, `state`, `bus`, `VERSION`을 볼 수 있다.
 - 이 Chromium에는 `Translator`(Chrome 내장 번역기)가 있지만 `availability()`가 끝나지 않는다. 내장 번역기 경로는 `window.Translator`에 모의 객체를 넣어 점검한다.
@@ -76,7 +77,8 @@ npm start            # http://127.0.0.1:8080
 | 위치 | 역할 |
 | --- | --- |
 | `index.html`, `assets/app.css` | 화면 뼈대와 스타일 |
-| `src/main.js` | 시작점, 탭 전환 |
+| `src/main.js` | 시작점, 탭 전환. 맨 앞에서 `ensureIsolation()`(`src/lib/isolation.js`)을 부른다 |
+| `coi-sw.js`, `src/lib/isolation.js` | 교차 출처 격리(여러 스레드). 서비스 워커는 **이 사이트 파일에만** COOP `same-origin`·COEP `credentialless`를 붙이고 다른 사이트 요청은 건드리지 않는다. 처음 한 번 새로 고치고, 무엇이든 실패하면 스레드 하나로 그냥 뜬다(앱이 뜨는 것을 막지 않는다) |
 | `src/state.js` | 프로젝트 상태(샷, 출력 설정, 얹은 소리 `state.audio.tracks`, 자막 `state.captions`). localStorage `smoothie:project:v1`. 소리를 바꾸면 `touchAudio()`, 자막을 바꾸면 `touchCaptions()`. `touchShots()`는 없어진 샷에 묶여 있던 소리·자막을 함께 지운다 |
 | `src/lib/` | DOM 도우미, IndexedDB(`smoothie-studio`), 에셋 관리 |
 | `src/lib/characters.js` | 캐릭터 보관함(localStorage `smoothie:characters:v1`): 이름 규칙·로마자 표기, 프롬프트의 `@이름` 찾기, 엔진에 보낼 영어 프롬프트 조립(`castPrompt`). 캐릭터의 목소리(`voice`·`speed`, 비우면 자동)와 `voiceOf(캐릭터)` |

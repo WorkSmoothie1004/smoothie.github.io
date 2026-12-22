@@ -108,24 +108,18 @@ export function findWanModels(info) {
   const fastPick = fastUnet ? { unet: fastUnet } : fast ? { lora: fast } : null;
   // 빠른 풀기: 작은 VAE (원래 VAE 목록에 함께 나온다)
   const tae = pick(lists.vaes, TAE_FILE.match);
-  // 꼼꼼하게 건너뛰기: ComfyUI 기본 노드라 파일은 필요 없고, 옛 ComfyUI에만 없다
-  const easyCache = !!info?.nodes?.EasyCache;
-  return { ...found, missing, nodesMissing, ready, fast, fastUnet, fastPick, fastNodesMissing, fastReady: ready && !!fastPick && !fastNodesMissing.length, tae, easyCache };
+  return { ...found, missing, nodesMissing, ready, fast, fastUnet, fastPick, fastNodesMissing, fastReady: ready && !!fastPick && !fastNodesMissing.length, tae };
 }
 
 // 영상 저장 노드는 ComfyUI 버전에 따라 입력 이름이 다르다(옛: format·codec, 새: format·format.codec). 둘 다 적으면 양쪽에서 통한다.
 const saveVideo = (video, prefix) => ({ class_type: 'SaveVideo', inputs: { video, filename_prefix: prefix, format: 'mp4', codec: 'h264', 'format.codec': 'h264' } });
-
-// ── 꼼꼼하게도 빠르게: EasyCache (ComfyUI 기본 노드, comfy_extras/nodes_easycache.py — 12/16자 소스에서 확인. 없는 옛 ComfyUI에서는 넣지 않는다).
-// 값은 ComfyUI의 기본값 그대로(건너뛰기 문턱 0.2, 전체의 15%~95% 구간에서만).
-export const EASYCACHE = { threshold: 0.2, start: 0.15, end: 0.95 };
 
 /**
  * 그림 → 영상 (Wan 2.2 5B). image 는 uploadImage 가 돌려준 파일 이름. 없으면 글만으로 만든다.
  * fast 를 주면 3번만 그린다(steps·cfg 는 쓰지 않는다): { lora } 는 원래 모델에 LoRA를 덧입히고, { unet } 은 FastWan을 합친 모델 파일을 그대로 쓴다.
  * tae(작은 VAE 파일 이름)를 주면 마지막에 영상으로 푸는 것만 그 VAE로 한다.
  */
-export function wanImageToVideo({ models, image = null, prompt, negative = WAN_NEGATIVE, width, height, length = 49, steps = 20, cfg = 5, seed = 0, fast = null, tae = null, cache = null }) {
+export function wanImageToVideo({ models, image = null, prompt, negative = WAN_NEGATIVE, width, height, length = 49, steps = 20, cfg = 5, seed = 0, fast = null, tae = null }) {
   const wf = {
     1: models.gguf
       ? { class_type: 'UnetLoaderGGUF', inputs: { unet_name: models.gguf } }
@@ -166,11 +160,6 @@ export function wanImageToVideo({ models, image = null, prompt, negative = WAN_N
   if (tae) {
     wf[18] = { class_type: 'VAELoader', inputs: { vae_name: tae } };
     wf[10].inputs.vae = ['18', 0];
-  }
-  // 꼼꼼하게(20번)에만: 앞 단계와 거의 같은 계산을 건너뛰는 ComfyUI 기본 노드 EasyCache. 빠르게(3번)는 건너뛸 단계가 없다.
-  if (cache && !fast) {
-    wf[19] = { class_type: 'EasyCache', inputs: { model: ['2', 0], reuse_threshold: cache.threshold ?? EASYCACHE.threshold, start_percent: EASYCACHE.start, end_percent: EASYCACHE.end, verbose: false } };
-    wf[9].inputs.model = ['19', 0];
   }
   return wf;
 }

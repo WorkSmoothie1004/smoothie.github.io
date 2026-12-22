@@ -6,7 +6,7 @@ import {
   refreshComfy, ensureComfy, comfyInfo, runWorkflow, uploadImage, localAccessState,
 } from '../engines/comfy.js';
 import {
-  WAN_FILES, FAST_WAN_FILE, FAST_STEPS, TAE_FILE, EASYCACHE, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
+  WAN_FILES, FAST_WAN_FILE, FAST_STEPS, TAE_FILE, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
   findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow,
 } from '../engines/comfy-workflows.js';
 import { findMentions, castPrompt } from '../lib/characters.js';
@@ -52,9 +52,6 @@ function testPattern() {
   return canvasToBlob(c, 'image/png');
 }
 
-// 건너뛰기(EasyCache)를 켰을 때의 안내. 숫자는 개발 환경 CPU에서 잰 것(ROADMAP 12/22 기록)
-const CACHE_NOTE = '앞 단계와 거의 같은 단계는 다시 그리지 않고 건너뜁니다(EasyCache). 그만큼 빨라지지만 잔결이 조금 달라질 수 있습니다.';
-
 export function initAiTab(root) {
   const saved = loadComfySettings();
   const ui = {
@@ -65,7 +62,6 @@ export function initAiTab(root) {
     draft: !!saved.draft, // 초안으로 먼저 보기
     speed: saved.speed === 'normal' ? 'normal' : 'fast', // 빠르게(FastWan 3번) · 꼼꼼하게(원래 20번)
     decode: saved.decode === 'clean' ? 'clean' : 'fast', // 영상 풀기: 빠르게(작은 VAE) · 깨끗하게(원래 VAE)
-    cache: saved.cache === true, // 꼼꼼하게로 만들 때 비슷한 단계 건너뛰기(EasyCache). 결과가 조금 달라지므로 기본은 끔
     models: null, // 마지막으로 연결했을 때 찾은 영상 모델 파일
     startId: null,
     busy: false,
@@ -236,20 +232,8 @@ export function initAiTab(root) {
     { id: 'fast', name: '⚡ 빠르게', title: `FastWan — ${FAST_STEPS}번만 그립니다` },
     { id: 'normal', name: '꼼꼼하게', title: '원래 모델 — 고급 설정의 그리는 횟수만큼(기본 20번)' },
   ], () => ui.speed, (v) => { ui.speed = v; saveComfySettings({ speed: v }); syncSpeed(); syncLong(); });
-  // 꼼꼼하게(20번)로 만들 때만: 앞 단계와 거의 같은 단계는 다시 계산하지 않고 건너뛴다(EasyCache, ComfyUI 기본 노드)
-  const cacheToggle = el('input', { type: 'checkbox', id: 'ai-cache', checked: ui.cache, onchange: () => { ui.cache = cacheToggle.checked; saveComfySettings({ cache: ui.cache }); syncSpeed(); } });
-  const cacheHint = el('p', { class: 'hint', id: 'ai-cache-hint' });
-  const cacheBox = el('div', { id: 'ai-cache-box' }, el('label', { class: 'check check-tight' }, cacheToggle, el('span', {}, '⏩ 꼼꼼하게로 만들 때 비슷한 단계 건너뛰기 (EasyCache)')), cacheHint);
   function syncSpeed() {
     const m = ui.models;
-    // 실제로 꼼꼼하게로 만들게 되는 경우(꼼꼼하게를 골랐거나, 빠른 영상 파일이 없을 때)에만 건너뛰기 칸을 보인다
-    cacheBox.hidden = ui.speed === 'fast' && (!m || m.fastReady);
-    cacheHint.classList.toggle('warn', ui.cache && !!m && !m.easyCache);
-    cacheHint.textContent = !ui.cache
-      ? '건너뛰지 않고 모든 단계를 다 그립니다. 가장 꼼꼼하지만 가장 오래 걸립니다.'
-      : m && !m.easyCache
-        ? '이 ComfyUI에는 건너뛰기 기능(EasyCache)이 없어 모든 단계를 다 그립니다. ComfyUI를 최신으로 업데이트하면 쓸 수 있습니다.'
-        : CACHE_NOTE;
     speedHint.classList.toggle('warn', ui.speed === 'fast' && !!m && !m.fastReady);
     speedHint.textContent = ui.speed === 'normal'
       ? '원래 모델로 그리는 횟수(기본 20번)만큼 그립니다. 빠르게보다 몇 배 오래 걸립니다.'
@@ -312,7 +296,6 @@ export function initAiTab(root) {
     el('div', { class: 'field-label' }, '속도'),
     speedRow,
     speedHint,
-    cacheBox,
     el('div', { class: 'field-label' }, '영상 풀기 (VAE)'),
     decodeRow,
     decodeHint,
@@ -452,8 +435,6 @@ export function initAiTab(root) {
       const useSteps = fast ? FAST_STEPS : draft ? Math.min(fullSteps, DRAFT_STEPS) : fullSteps;
       // 영상 풀기: 작은 VAE 파일이 있으면 그것으로 푼다. 없으면 원래 VAE로 풀고 알려 준다
       const tae = wan && ui.decode === 'fast' ? models.tae : null;
-      // 꼼꼼하게로 만들면: 비슷한 단계 건너뛰기(EasyCache). 옛 ComfyUI에는 없어서 그때는 넣지 않는다
-      const cache = wan && !fast && ui.cache && models.easyCache ? { threshold: EASYCACHE.threshold } : null;
       if (wan && ui.decode === 'fast' && !tae) toast(`작은 VAE 파일(${TAE_FILE.size})이 없어 원래 VAE로 풉니다(느림). 「처음이라면」 안내의 3번에서 받을 수 있습니다.`, 'warn');
       const seedValue = opts.seed ?? (Number(seed.value) || randomSeed());
       const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -508,14 +489,14 @@ export function initAiTab(root) {
         if (wan) {
           say('시작 이미지를 내 PC로 보내는 중…', null);
           const image = await startImageFile(info, size.width, size.height, signal);
-          workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: useSteps, seed: partSeed, fast, tae, cache });
+          workflow = wanImageToVideo({ models, image, prompt: promptEn, width: size.width, height: size.height, length: ui.length, steps: useSteps, seed: partSeed, fast, tae });
         } else {
           const image = ui.custom.slots.image ? await startImageFile(info, 0, 0, signal) : null;
           workflow = fillWorkflow(ui.custom, { prompt: promptEn, image: image || '', seed: partSeed });
         }
         const results = await runWorkflow(info.url, workflow, { signal, onStatus: say });
         const meta = { prompt: partText || undefined, seed: partSeed, model: wan ? 'wan2.2-5b' : `custom:${ui.customName}`, startFrom: ui.startId || undefined };
-        if (wan) Object.assign(meta, { frames: ui.length, steps: useSteps, speed: fast ? 'fast' : 'normal', decode: tae ? 'fast' : 'clean', cache: cache ? 'easy' : 'off' });
+        if (wan) Object.assign(meta, { frames: ui.length, steps: useSteps, speed: fast ? 'fast' : 'normal', decode: tae ? 'fast' : 'clean' });
         if (draft) meta.draft = { size: full.id, steps: fullSteps }; // 본편으로 다시 만들 때 쓸 값
         if (opts.final) meta.finalOf = opts.final;
         if (chainId) meta.chain = { id: chainId, index: part, total: parts };
@@ -612,7 +593,6 @@ export function initAiTab(root) {
     steps.value = m.draft.steps;
     if (m.speed === 'fast' || m.speed === 'normal') { ui.speed = m.speed; markChips(speedRow, ui.speed); syncSpeed(); }
     if (m.decode === 'fast' || m.decode === 'clean') { ui.decode = m.decode; markChips(decodeRow, ui.decode); syncDecode(); }
-    if (m.cache === 'easy' || m.cache === 'off') { ui.cache = m.cache === 'easy'; cacheToggle.checked = ui.cache; syncSpeed(); }
     seed.value = m.seed;
     await setStart(m.startFrom && (await getAsset(m.startFrom)) ? m.startFrom : null);
     sync();

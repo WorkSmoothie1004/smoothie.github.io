@@ -190,6 +190,8 @@ export async function connectComfy({ url = getComfyUrl(), signal, onStatus } = {
     version: stats.system.comfyui_version || '',
     device: String(dev.name || '').replace(/^cuda:\d+\s*/, '').replace(/\s*:\s*\w+$/, '') || dev.type || '',
     deviceType: dev.type || '',
+    // ComfyUI 를 켤 때 붙인 옵션(진짜 /system_stats 의 system.argv). 모르면 null
+    argv: Array.isArray(stats.system.argv) ? stats.system.argv.map(String) : null,
     vramGB: dev.vram_total ? dev.vram_total / 2 ** 30 : 0,
     nodes,
     lists: {

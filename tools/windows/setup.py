@@ -57,6 +57,12 @@ MODELS = {
          'url': f'{HF}/Comfy-Org/flux2-klein/resolve/main/split_files/vae/flux2-vae.safetensors'},
     ],
 }
+# 그래픽 카드 없는 PC용: 빠른 영상 LoRA 를 원래 5B 모델에 미리 합친 파일.
+# 앱은 이름에 fastwan 이 든 모델 파일이 있으면 LoRA 대신 그것을 「빠르게」에 쓴다(comfy-workflows.js 의 FAST_UNET).
+WAN_BASE = 'wan2.2_ti2v_5B_fp16.safetensors'
+FAST_LORA = 'Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors'
+FAST_MERGED = 'wan22-5b-fastwan-merged-fp8.safetensors'
+
 CHOICES = {
     'all': ['video', 'image'],
     'video': ['video'],
@@ -150,10 +156,10 @@ def fetch(url, part, expect, label):
             if err.code == 416 and have:  # 받아 둔 조각이 원본보다 크다: 처음부터
                 os.remove(part)
                 have = 0
-            say(f'    서버 응답 {err.code} — {wait}초 뒤 다시 시도합니다 ({attempt}/{RETRIES})')
+            say(f'    서버 응답 {err.code} - {wait}초 뒤 다시 시도합니다 ({attempt}/{RETRIES})')
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as err:
             print()
-            say(f'    받는 중 끊김: {err} — {wait}초 뒤 이어 받습니다 ({attempt}/{RETRIES})')
+            say(f'    받는 중 끊김: {err} - {wait}초 뒤 이어 받습니다 ({attempt}/{RETRIES})')
         if attempt == RETRIES:
             raise SetupError(f'{label}: 여러 번 시도했지만 받지 못했습니다. 인터넷을 확인하고 설치를 다시 실행하면 이어 받습니다.')
         time.sleep(wait)
@@ -238,10 +244,18 @@ def copy_app(app_src, app_dst):
     shutil.copy2(os.path.join(app_src, 'tools', 'serve.py'), os.path.join(app_dst, 'serve.py'))
 
 
+# 그래픽 카드 없는 PC 에서 ComfyUI 를 켜는 옵션. 개발 환경(CPU 4코어, 메모리 13GB 한도)에서 잰 숫자는 모두 이 옵션으로 쟀다.
+#  --fp8_e4m3fn-unet : 그리는 모델을 8비트로 들고 있는다. 없으면 CPU 에서는 32비트로 풀어 영상 모델 하나가 20GB 가 되어
+#                      메모리 15GB 에서 꺼졌다(12/17).
+#  --cache-none      : 작업이 끝나면 모델을 내려놓는다. 글 이해 모델과 그리는 모델을 함께 들고 있으면 메모리가 넘쳤다(12/17, 12/23).
+#                      대신 작업마다 모델 파일을 다시 읽는다.
+CPU_FLAGS = ' --cpu --fp8_e4m3fn-unet --cache-none'
+
+
 def launcher_text(gpu):
     """실행 파일(.bat) 내용. 명령 줄은 영문만 쓰고, 안내 글은 UTF-8 로 둔다(chcp 65001)."""
     py = f'{PORTABLE}\\python_embeded\\python.exe'
-    extra = ' --cpu' if gpu == 'cpu' else ''
+    extra = CPU_FLAGS if gpu == 'cpu' else ''
     origin = f'http://127.0.0.1:{APP_PORT}'
     lines = [
         '@echo off',
@@ -263,6 +277,79 @@ def launcher_text(gpu):
         '',
     ]
     return '\r\n'.join(lines)
+
+
+def merge_fastwan(models_dir):
+    """그래픽 카드 없는 PC 용: 빠른 영상 LoRA 를 원래 5B 모델에 미리 합쳐 파일 하나(5GB)로 둔다.
+    CPU 에서는 ComfyUI 가 LoRA 를 덧입히는 동안 원래 무게를 따로 들고 있어 메모리가 모자라 꺼졌다(개발 환경 13GB 한도에서 두 번, 12/20).
+    합치는 식은 ComfyUI 의 LoRA 적용과 같다: 무게 += (up @ down) * (alpha / rank), 무게 += diff, 치우침 += diff_b.
+    큰 무게(2차원 이상)는 --fp8_e4m3fn-unet 으로 읽을 때와 같은 8비트(fp8)로, 나머지는 16비트로 저장한다.
+    개발 환경에서 같은 두 파일로 만든 결과가 12/20 에 실제로 영상을 만든 합친 파일과 바이트까지 같았다(12/23).
+    돌려주는 값: 'made' / 'exists' / 'missing'(재료 파일 없음) / 'failed'"""
+    base_p = os.path.join(models_dir, 'diffusion_models', WAN_BASE)
+    lora_p = os.path.join(models_dir, 'loras', FAST_LORA)
+    out_p = os.path.join(models_dir, 'diffusion_models', FAST_MERGED)
+    if os.path.isfile(out_p):
+        say(f'  [OK] {FAST_MERGED} (이미 있음)')
+        return 'exists'
+    if not (os.path.isfile(base_p) and os.path.isfile(lora_p)):
+        return 'missing'
+    say('그래픽 카드 없는 PC 용으로 빠른 영상 파일을 미리 합칩니다 (몇 분 걸립니다, 메모리 약 6GB)...')
+    try:
+        import torch
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+    except Exception as e:  # 이 파이썬에 torch 가 없다 (ComfyUI 묶음판의 파이썬에는 있다)
+        say(f'  ! 합치지 못했습니다: {e}')
+        say('    「빠르게」 영상은 LoRA 를 덧입혀 만들게 되며, 메모리가 모자라면 실패할 수 있습니다.')
+        return 'failed'
+    part = out_p + '.part'
+    try:
+        lora = safe_open(lora_p, 'pt')
+        base = safe_open(base_p, 'pt')
+        lk = set(lora.keys())
+        used = set()
+        out = {}
+        n_lora = 0
+        pre = 'diffusion_model.'
+        for k in base.keys():
+            w = base.get_tensor(k)
+            wf = None
+            if k.endswith('.weight') and pre + k[:-7] + '.lora_up.weight' in lk:
+                s = pre + k[:-7]
+                up = lora.get_tensor(s + '.lora_up.weight').float()
+                down = lora.get_tensor(s + '.lora_down.weight').float()
+                scale = 1.0
+                if s + '.alpha' in lk:
+                    scale = float(lora.get_tensor(s + '.alpha')) / down.shape[0]
+                    used.add(s + '.alpha')
+                wf = w.float() + (up.flatten(1) @ down.flatten(1)).reshape(w.shape) * scale
+                used.update({s + '.lora_up.weight', s + '.lora_down.weight'})
+                n_lora += 1
+            elif k.endswith('.weight') and pre + k[:-7] + '.diff' in lk:
+                wf = w.float() + lora.get_tensor(pre + k[:-7] + '.diff').float().reshape(w.shape)
+                used.add(pre + k[:-7] + '.diff')
+            elif k.endswith('.bias') and pre + k[:-5] + '.diff_b' in lk:
+                wf = w.float() + lora.get_tensor(pre + k[:-5] + '.diff_b').float().reshape(w.shape)
+                used.add(pre + k[:-5] + '.diff_b')
+            elif pre + k + '.diff' in lk:
+                wf = w.float() + lora.get_tensor(pre + k + '.diff').float().reshape(w.shape)
+                used.add(pre + k + '.diff')
+            t = wf if wf is not None else w.float()
+            big = t.ndim >= 2 and k.endswith('.weight') and t.shape[0] > 64
+            out[k] = t.to(torch.float8_e4m3fn) if big else t.to(torch.float16)
+        if not n_lora:
+            raise SetupError('LoRA 가 원래 모델의 어느 자리에도 맞지 않습니다')
+        save_file(out, part)
+        os.replace(part, out_p)
+    except Exception as e:
+        if os.path.exists(part):
+            os.remove(part)
+        say(f'  ! 합치지 못했습니다: {e}')
+        say('    「빠르게」 영상은 LoRA 를 덧입혀 만들게 되며, 메모리가 모자라면 실패할 수 있습니다.')
+        return 'failed'
+    say(f'  [OK] {FAST_MERGED} ({gb(os.path.getsize(out_p))}, LoRA {n_lora}곳, 쓰지 않은 LoRA 조각 {len(lk - used)}개)')
+    return 'made'
 
 
 def write_launcher(root, gpu):
@@ -364,6 +451,9 @@ def run(argv=None):
     if wanted:
         say(f'모델 파일 {len(wanted)}개를 받습니다 (받을 양 {gb(need)}). 끊겨도 다시 실행하면 이어 받습니다.')
     results = [get_model(m, models_dir) for m in wanted]
+    if args.gpu == 'cpu':
+        say()
+        merge_fastwan(models_dir)
 
     say()
     say('앱을 복사하고 실행 파일을 만듭니다...')

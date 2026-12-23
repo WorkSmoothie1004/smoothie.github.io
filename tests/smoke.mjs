@@ -879,7 +879,8 @@ await step('캐릭터: 내 PC의 FLUX.2 klein 은 기준 그림을 함께 보내
   const wantRef = `Mongi hugs Dali on the sofa. Mongi is the character in image 1 (${MONGI_EN}). Dali is the character in image 2 (${DALI_EN}). Keep every character exactly as in the reference image: same face, colors, fur or hair, outfit details and body proportions. Each character appears only once in the picture.`;
   assert(pos.end.inputs.text === wantRef, '보낸 프롬프트가 예상과 다름: ' + pos.end.inputs.text);
   const scales = Object.values(wf).filter((x) => x.class_type === 'ImageScaleToTotalPixels').map((x) => x.inputs.megapixels);
-  assert(scales.join() === '0.5,0.5', '기준 그림 읽는 크기가 고른 값과 다름: ' + scales.join());
+  // 고른 크기(0.5)를 따르되 원래 그림보다 키우지 않는다: 몽이 기준 그림은 모의 서버가 그린 64×64(→ 가장 작은 값 0.01), 달이는 960×540(0.49)
+  assert(scales.join() === '0.01,0.49', '기준 그림 읽는 크기가 고른 값과 다름: ' + scales.join());
   const s2 = nodeOf(wf, 'Flux2Scheduler').inputs;
   assert(s2.width === 1280 && s2.height === 720 && nodeOf(wf, 'RandomNoise').inputs.noise_seed === 77, '크기·시드가 예상과 다름');
   let img = await newestAsset('image');
@@ -916,6 +917,79 @@ await step('캐릭터: 내 PC의 FLUX.2 klein 은 기준 그림을 함께 보내
   assert(Object.values(wf).filter((x) => x.class_type === 'LoadImage').length === 1, '지워진 기준 그림을 보내려 함');
   assert(text.includes(`Mongi is ${MONGI_EN}. Dali is the character in image 1 (${DALI_EN}). Keep the character exactly`), '기준 그림이 없는 캐릭터의 프롬프트가 예상과 다름: ' + text);
   await page.click('#tab-image .engine-chips [data-id="cloud"]');
+});
+
+await step('그래픽 카드 없는 PC: 캐릭터 기준 그림을 자동으로 작게 읽고(어느 PC든 원래 크기보다 키우지 않음), 메모리를 아끼는 켜는 옵션과 LoRA 메모리를 알려 준다', async () => {
+  // 앞 단계가 남긴 것: 몽이는 기준 그림이 지워졌고, 달이의 기준 그림은 갤러리 그림(960×540 = 0.49 메가화소)
+  const scales = () => Object.values(lastJob()).filter((x) => x.class_type === 'ImageScaleToTotalPixels').map((x) => x.inputs.megapixels).join();
+  const draw = async () => { const n = await cardCount('#img-results'); await page.click('#img-generate'); await waitCard(n); };
+  const reconnect = async (chip) => { await page.click('.tabs button[data-tab=ai]'); await page.click('#ai-connect'); await waitText('#ai-conn-chip', chip); await page.click('.tabs button[data-tab=image]'); };
+  const before = await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}').refMegapixels ?? null);
+  const saved = { argv: mock.state.argv, models: mock.state.models, fast: mock.state.fast, fastUnet: mock.state.fastUnet, klein: mock.state.klein };
+  mock.state.klein = true;
+  try {
+    await reconnect(/연결됨 · Mock RTX/);
+    await page.click('#tab-image .engine-chips [data-id="comfy"]');
+    await page.waitForFunction(() => document.querySelector('#img-ckpt').options.length === 3);
+    await page.selectOption('#img-ckpt', '@flux2-klein');
+    await page.selectOption('#img-refsize', 'auto');
+    assert(await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1')).refMegapixels) === null, '「자동」을 고르면 저장된 크기가 비어야 함');
+    await page.fill('#img-prompt', '@달이 reading a book');
+    // 그래픽 카드 있음 + 자동: 1 메가화소까지 읽되 원래(0.49)보다 키우지 않는다
+    await draw();
+    assert(scales() === '0.49', '원래 크기보다 키워 읽음: ' + scales());
+    assert((await page.textContent('#img-refsize-note')) === '', '그래픽 카드가 있는데 작게 읽는다고 안내함');
+    // 그래픽 카드 없음(CPU) + 자동: 0.25 메가화소(512×512)로 작게 읽고, 그렇게 한다고 알려 준다
+    mock.state.cpu = true;
+    await reconnect(/연결됨 · CPU \(그래픽 카드 없음\)/);
+    await waitText('#img-refsize-note', /그래픽 카드 없이\(CPU\).*512×512/);
+    // 대본 탭도 장면 그림이 오래 걸린다고 미리 알려 준다
+    await page.click('.tabs button[data-tab=script]');
+    await waitText('#script-engine-note', /그래픽 카드 없이\(CPU\).*약 11분/);
+    await page.click('.tabs button[data-tab=image]');
+    await draw();
+    assert(scales() === '0.25', '그래픽 카드 없는 PC에서 작게 읽지 않음: ' + scales());
+    // 직접 고른 값은 CPU에서도 따른다 — 단, 원래보다 키우지는 않는다
+    await page.selectOption('#img-refsize', '1');
+    assert((await page.textContent('#img-refsize-note')) === '', '직접 고른 크기인데 자동 안내가 남음');
+    await draw();
+    assert(scales() === '0.49', '직접 고른 크기(또렷하게)를 따르지 않거나 원래보다 키움: ' + scales());
+    await page.selectOption('#img-refsize', '0.25');
+    await draw();
+    assert(scales() === '0.25', '직접 고른 크기(빠르게)를 따르지 않음: ' + scales());
+    // AI 영상 탭: 메모리를 아끼는 옵션 없이 켠 CPU ComfyUI 면 붙일 옵션을 알려 준다 (진짜 /system_stats 의 argv 로 안다)
+    mock.state.argv = ['main.py', '--cpu', '--enable-cors-header', 'http://127.0.0.1'];
+    await reconnect(/CPU/);
+    await page.click('.tabs button[data-tab=ai]');
+    await waitText('#ai-cpu-flags', /--fp8_e4m3fn-unet --cache-none 없이 켰습니다/);
+    assert(await page.isVisible('#ai-cpu-flags') && (await aiText('#ai-conn-status')).includes('그래픽 카드 없이(CPU) 돕니다'), 'CPU 연결 안내가 예상과 다름');
+    mock.state.argv = ['main.py', '--cpu', '--fp8_e4m3fn-unet', '--cache-none', '--enable-cors-header', 'http://127.0.0.1'];
+    await reconnect(/CPU/);
+    await page.click('.tabs button[data-tab=ai]');
+    await page.waitForFunction(() => document.querySelector('#ai-cpu-flags').hidden);
+    // 빠른 영상 LoRA 만 있으면 CPU 에서는 메모리가 넘칠 수 있다고 알리고, 미리 합친 파일이 있으면 그것을 쓴다
+    mock.state.models = true; mock.state.fast = true; mock.state.fastUnet = false;
+    await page.click('#ai-speed [data-id="fast"]');
+    await reconnect(/CPU/);
+    await page.click('.tabs button[data-tab=ai]');
+    await waitText('#ai-speed-hint', /LoRA를 덧입히는 동안 메모리가 크게 늘어/);
+    mock.state.fastUnet = true;
+    await reconnect(/CPU/);
+    await page.click('.tabs button[data-tab=ai]');
+    await waitText('#ai-speed-hint', /3번만 그려/);
+    // 그래픽 카드가 있으면 LoRA 그대로 (안내 없음)
+    mock.state.cpu = false; mock.state.fastUnet = false;
+    await reconnect(/Mock RTX/);
+    await page.click('.tabs button[data-tab=ai]');
+    await waitText('#ai-speed-hint', /3번만 그려/);
+    assert(await page.evaluate(() => document.querySelector('#ai-cpu-flags').hidden), '그래픽 카드가 있는데 CPU 옵션 안내가 보임');
+  } finally {
+    Object.assign(mock.state, saved);
+    mock.state.cpu = false;
+    await page.evaluate((v) => { const s = JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}'); s.refMegapixels = v; localStorage.setItem('smoothie:comfy:v1', JSON.stringify(s)); }, before);
+    await reconnect(/연결됨 · Mock RTX/);
+    await page.click('#tab-image .engine-chips [data-id="cloud"]');
+  }
 });
 
 await step('AI 영상: @캐릭터를 쓰면 기준 그림으로 첫 장면을 그려서 시작한다', async () => {
@@ -2590,8 +2664,18 @@ await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱�
     assert(!fs.existsSync(model + '.part'), '받다 만 조각 파일이 남음');
     // 다시 실행하면 이미 있는 파일은 다시 받지 않는다
     const before = asked.length;
+    // 그래픽 카드 없는 PC 는 빠른 영상 LoRA 를 원래 모델에 미리 합친다. 여기 파이썬(torch 없음)·가짜 파일로는 합치지 못하는데,
+    // 그래도 설치는 끝나고 반쯤 만든 파일이 남지 않아야 한다 (실제로 합치는 것은 ComfyUI 묶음판의 파이썬으로 따로 확인 — ROADMAP 12/23)
+    fs.mkdirSync(path.join(comfy, 'models', 'loras'), { recursive: true });
+    const fakeBase = path.join(comfy, 'models', 'diffusion_models', 'wan2.2_ti2v_5B_fp16.safetensors');
+    const fakeLora = path.join(comfy, 'models', 'loras', 'Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors');
+    fs.writeFileSync(fakeBase, 'not a model'); fs.writeFileSync(fakeLora, 'not a model');
     const again = await setup('--models', 'video', '--gpu', 'cpu');
     assert(again.status === 0 && asked.length === before && again.out.includes('이미 있음'), '이미 받은 모델을 또 받음');
+    assert(again.out.includes('빠른 영상 파일을 미리 합칩니다') && again.out.includes('합치지 못했습니다'), `그래픽 카드 없는 PC 에서 빠른 영상 파일을 합치려 하지 않거나, 실패를 알리지 않음: ${again.out.slice(-300)}`);
+    const merged = path.join(comfy, 'models', 'diffusion_models', 'wan22-5b-fastwan-merged-fp8.safetensors');
+    assert(!fs.existsSync(merged) && !fs.existsSync(merged + '.part'), '합치지 못한 파일이 남음');
+    fs.rmSync(fakeBase); fs.rmSync(fakeLora);
     // 해시가 다른 파일은 버리고 실패로 끝낸다
     const bad = await setup('--models', 'image', '--gpu', 'nvidia');
     assert(bad.status === 1 && bad.out.includes('원본과 다릅니다'), `깨진 파일을 받아들임: ${bad.out.slice(-200)}`);
@@ -2600,13 +2684,15 @@ await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱�
     models.close();
   }
 
-  // ④ 켜는 파일: 그래픽 카드가 없을 때(위에서 마지막으로 성공한 실행)는 --cpu 가 붙는다
+  const { CPU_FLAGS } = await import(new URL('../src/engines/comfy-workflows.js', import.meta.url));
+  // ④ 켜는 파일: 그래픽 카드가 없을 때(위에서 마지막으로 성공한 실행)는 --cpu 와, CPU 에서 메모리를 아끼는 옵션 두 개가 붙는다
+  //    (개발 환경의 CPU 숫자는 모두 이 옵션으로 쟀다. --cpu 만으로는 영상 모델을 32비트로 풀어 메모리 15GB 에서 꺼졌다)
   const launcher = fs.readFileSync(path.join(dir, 'Smoothie-Start.bat'), 'utf8');
   assert(!/(^|[^\r])\n/.test(launcher), '켜는 파일의 줄 끝이 CRLF 가 아님');
   const commands = launcher.split('\r\n').filter((l) => !l.startsWith('echo'));
   assert(!commands.some((l) => /[^\x00-\x7f]/.test(l)), '켜는 파일의 명령 줄에 영문이 아닌 글자가 있음');
   const main = commands.find((l) => l.includes('ComfyUI\\main.py'));
-  assert(main && main.includes('python_embeded\\python.exe') && main.includes('--disable-auto-launch') && main.endsWith('--enable-cors-header http://127.0.0.1:8790 --cpu'), `ComfyUI 실행 줄이 이상함: ${main}`);
+  assert(main && main.includes('python_embeded\\python.exe') && main.includes('--disable-auto-launch') && main.endsWith(`--enable-cors-header http://127.0.0.1:8790 --cpu ${CPU_FLAGS.join(' ')}`) && CPU_FLAGS.join(' ') === '--fp8_e4m3fn-unet --cache-none', `ComfyUI 실행 줄이 이상함: ${main}`);
   assert(commands.some((l) => l.includes('app\\serve.py" 8790')) && commands.includes('start "" "http://127.0.0.1:8790/"'), '앱을 띄우는 줄이 없음');
 
   // ⑤ 복사된 앱을 설치 도구의 서버로 띄워 실제로 연다

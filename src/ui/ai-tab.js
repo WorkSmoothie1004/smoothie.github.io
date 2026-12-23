@@ -6,7 +6,7 @@ import {
   refreshComfy, ensureComfy, comfyInfo, runWorkflow, uploadImage, localAccessState,
 } from '../engines/comfy.js';
 import {
-  WAN_FILES, FAST_WAN_FILE, FAST_STEPS, TAE_FILE, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
+  WAN_FILES, FAST_WAN_FILE, FAST_STEPS, TAE_FILE, CPU_FLAGS, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
   findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow,
 } from '../engines/comfy-workflows.js';
 import { findMentions, castPrompt } from '../lib/characters.js';
@@ -76,6 +76,8 @@ export function initAiTab(root) {
   const urlInput = el('input', { type: 'text', id: 'ai-url', value: saved.url || DEFAULT_URL, spellcheck: false, autocomplete: 'off', 'aria-label': 'ComfyUI 주소', placeholder: DEFAULT_URL });
   const connBtn = el('button', { class: 'btn', id: 'ai-connect', onclick: () => connect() }, '연결 확인');
   const connStatus = el('p', { class: 'hint', id: 'ai-conn-status', 'aria-live': 'polite' });
+  // 그래픽 카드 없이 도는 ComfyUI 가 메모리를 아끼는 옵션 없이 켜졌을 때의 안내
+  const cpuFlags = el('p', { class: 'hint warn', id: 'ai-cpu-flags', hidden: true });
   const modelList = el('ul', { class: 'check-list', id: 'ai-models', hidden: true });
   const testBtn = el('button', { class: 'btn btn-small', id: 'ai-test', title: '모델 파일 없이도 됩니다. 그림 한 장을 내 PC로 보내 1초짜리 영상으로 돌려받아 봅니다.', onclick: runTest }, '🔌 연결 시험 (모델 없이)');
 
@@ -104,7 +106,8 @@ export function initAiTab(root) {
       { class: 'steps' },
       el('li', {}, el('a', { href: COMFY_HOME, target: '_blank', rel: 'noopener' }, 'ComfyUI'), '를 내 PC에 설치합니다. 무료 공개 프로그램이고, NVIDIA 그래픽 카드(메모리 8GB 이상)를 권합니다.'),
       el('li', {}, 'ComfyUI를 아래 옵션을 붙여 실행합니다. 이 사이트에서 오는 연결만 받게 하는 옵션입니다.', el('div', { class: 'code-row' }, cmd, copyBtn),
-        el('span', { class: 'hint' }, '윈도우 묶음판(portable)은 run_nvidia_gpu.bat 파일을 메모장으로 열어, python 으로 시작하는 줄 끝에 --enable-cors-header 부터 뒤쪽을 붙여 넣으면 됩니다.')),
+        el('span', { class: 'hint' }, '윈도우 묶음판(portable)은 run_nvidia_gpu.bat 파일을 메모장으로 열어, python 으로 시작하는 줄 끝에 --enable-cors-header 부터 뒤쪽을 붙여 넣으면 됩니다.'),
+        el('span', { class: 'hint', id: 'ai-guide-cpu' }, '그래픽 카드가 없으면 끝에 ', el('code', {}, `--cpu ${CPU_FLAGS.join(' ')}`), ' 도 붙여 주세요. 메모리를 아끼는 옵션으로, 없으면 16GB PC에서 메모리가 넘쳐 아주 느려지거나 꺼질 수 있습니다.')),
       el('li', {}, '영상 모델 파일 3개(합쳐서 약 18GB)를 내려받아 ComfyUI 폴더 안의 정해진 자리에 넣습니다.',
         el('ul', { class: 'file-list' }, WAN_FILES.map((f) => el('li', {}, el('a', { href: f.url, target: '_blank', rel: 'noopener' }, f.file), ` (${f.size}) → `, el('code', {}, f.folder)))),
         el('span', { class: 'hint' }, '⚡ 빠르게 만들려면 하나 더: ', el('a', { href: FAST_WAN_FILE.url, target: '_blank', rel: 'noopener' }, FAST_WAN_FILE.file), ` (${FAST_WAN_FILE.size}) → `, el('code', {}, FAST_WAN_FILE.folder)),
@@ -144,10 +147,18 @@ export function initAiTab(root) {
     if (info) {
       const gpu = info.deviceType === 'cpu' ? 'CPU (그래픽 카드 없음)' : `${info.device}${info.vramGB ? ` · ${Math.round(info.vramGB)}GB` : ''}`;
       connChip.textContent = `연결됨 · ${gpu}`;
-      connStatus.textContent = `ComfyUI ${info.version}${info.deviceType === 'cpu' ? ' — 그래픽 카드 없이는 영상 생성이 매우 느리거나 안 됩니다.' : ''}`;
-      connStatus.classList.toggle('warn', info.deviceType === 'cpu');
+      ui.cpu = info.deviceType === 'cpu';
+      connStatus.textContent = `ComfyUI ${info.version}${ui.cpu ? ` — 그래픽 카드 없이(CPU) 돕니다. ⚡ 빠르게와 빠른 풀기로 만드세요(개발용 서버 4코어에서 1초 영상 약 4분 20초).` : ''}`;
+      connStatus.classList.toggle('warn', ui.cpu);
+      const lacking = ui.cpu && info.argv ? CPU_FLAGS.filter((f) => !info.argv.includes(f)) : [];
+      cpuFlags.hidden = !lacking.length;
+      cpuFlags.textContent = lacking.length
+        ? `⚠ ComfyUI를 ${lacking.join(' ')} 없이 켰습니다. 그래픽 카드 없이는 모델을 크게 풀어 들고 있어 메모리가 넘치고(16GB PC에서) 아주 느려지거나 꺼질 수 있습니다. 켤 때 ${CPU_FLAGS.join(' ')} 를 붙여 다시 켜 주세요(설치 도구가 만든 켜는 파일에는 붙어 있습니다).`
+        : '';
     } else {
       connChip.textContent = '연결 안 됨';
+      ui.cpu = false;
+      cpuFlags.hidden = true;
       connStatus.textContent = error ? `⚠ ${error.message}` : '';
       connStatus.classList.toggle('warn', !!error);
       if (error && ['cors', 'offline'].includes(error.kind)) guide.open = true;
@@ -234,11 +245,15 @@ export function initAiTab(root) {
   ], () => ui.speed, (v) => { ui.speed = v; saveComfySettings({ speed: v }); syncSpeed(); syncLong(); });
   function syncSpeed() {
     const m = ui.models;
-    speedHint.classList.toggle('warn', ui.speed === 'fast' && !!m && !m.fastReady);
+    // 그래픽 카드 없는 PC에서 LoRA를 덧입히면 메모리가 크게 는다(개발용 서버 13GB 한도에서 두 번 꺼짐, 12/20)
+    const cpuLora = ui.speed === 'fast' && !!m?.fastReady && !!m.fastPick?.lora && ui.cpu;
+    speedHint.classList.toggle('warn', (ui.speed === 'fast' && !!m && !m.fastReady) || cpuLora);
     speedHint.textContent = ui.speed === 'normal'
       ? '원래 모델로 그리는 횟수(기본 20번)만큼 그립니다. 빠르게보다 몇 배 오래 걸립니다.'
       : !m
         ? `빠른 영상 파일(FastWan, ${FAST_WAN_FILE.size})이 있으면 ${FAST_STEPS}번만 그려 몇 배 빨리 만듭니다. 연결하면 파일이 있는지 알려 드립니다.`
+        : cpuLora
+          ? `⚠ 그래픽 카드 없이(CPU) 도는 ComfyUI에서는 빠른 영상 LoRA를 덧입히는 동안 메모리가 크게 늘어 꺼질 수 있습니다(개발용 서버 13GB에서 두 번 꺼짐). 설치 도구를 다시 실행하면 그래픽 카드 없는 PC용으로 미리 합친 파일(5GB)을 만들어 둡니다.`
         : m.fastReady
           ? `${FAST_STEPS}번만 그려 몇 배 빨리 만듭니다(FastWan). 움직임·화질이 꼼꼼하게와 조금 다를 수 있습니다.`
           : !m.ready
@@ -608,6 +623,7 @@ export function initAiTab(root) {
         el('div', { class: 'row' }, el('span', { class: 'field-label box-title' }, '내 PC 연결'), el('span', { class: 'spacer' }), connChip),
         el('div', { class: 'row tight' }, urlInput, connBtn),
         connStatus,
+        cpuFlags,
         modelList,
         el('div', { class: 'row' }, testBtn),
         guide),
@@ -646,7 +662,7 @@ export function initAiTab(root) {
         el('div', { class: 'empty' },
           el('div', { class: 'empty-icon' }, '🧠'),
           el('p', {}, '내 PC의 그래픽 카드로, 그림 속 인물이 진짜로 움직이는 영상을 만듭니다'),
-          el('p', { class: 'hint' }, '필요한 것: 그래픽 카드가 있는 PC · 무료 프로그램 ComfyUI · 영상 모델 파일(약 18GB)'),
+          el('p', { class: 'hint' }, '필요한 것: PC(그래픽 카드가 있으면 훨씬 빠릅니다) · 무료 프로그램 ComfyUI · 영상 모델 파일(약 18GB)'),
           el('p', { class: 'hint' }, '왼쪽의 「처음이라면」을 따라 준비한 뒤 「연결 확인」을 눌러 보세요. 결제나 가입은 없습니다.'))
       );
     }

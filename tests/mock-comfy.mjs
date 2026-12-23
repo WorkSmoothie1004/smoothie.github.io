@@ -45,6 +45,8 @@ export function startMockComfy() {
     fastUnet: false, // FastWan을 미리 합친 모델 파일이 들어 있는지
     tae: false, // 빠른 풀기용 작은 VAE(lighttaew2_2)가 models/vae_approx 에 들어 있는지
     oldComfy: false, // true 면 FLUX.2 용 기능(노드)이 없는 오래된 ComfyUI 흉내
+    cpu: false, // true 면 그래픽 카드 없이 CPU로 도는 ComfyUI 흉내 (/system_stats 의 장치가 cpu)
+    argv: ['main.py', '--enable-cors-header', 'http://127.0.0.1'], // ComfyUI 를 켤 때 붙인 옵션 (진짜 /system_stats 의 system.argv)
     checkpoints: ['dreamy-v1.safetensors', 'toon-xl.safetensors'],
     pollsBeforeDone: 2, // 몇 번 물어본 뒤에 끝났다고 답할지
     failWith: null, // 'oom' 이면 실행 중 메모리 부족 오류
@@ -105,7 +107,9 @@ export function startMockComfy() {
     const body = () => { try { return JSON.parse(raw.toString('utf8') || '{}'); } catch { return {}; } };
 
     if (url.pathname === '/system_stats') {
-      return json(200, { system: { os: 'mock', comfyui_version: '0.49.0-mock' }, devices: [{ name: 'cuda:0 Mock RTX 4070 : cudaMallocAsync', type: 'cuda', vram_total: 12 * 2 ** 30 }] });
+      // state.cpu: 그래픽 카드 없이 CPU로 도는 ComfyUI (--cpu). 진짜도 name·type 이 'cpu' 이고 vram_total 에 메모리 크기를 적는다
+      const device = state.cpu ? { name: 'cpu', type: 'cpu', index: null, vram_total: 16 * 2 ** 30 } : { name: 'cuda:0 Mock RTX 4070 : cudaMallocAsync', type: 'cuda', vram_total: 12 * 2 ** 30 };
+      return json(200, { system: { os: 'mock', comfyui_version: '0.49.0-mock', argv: state.argv }, devices: [device] });
     }
     if (url.pathname.startsWith('/object_info/')) return json(200, objectInfo(decodeURIComponent(url.pathname.slice('/object_info/'.length))));
     if (url.pathname === '/upload/image' && req.method === 'POST') {

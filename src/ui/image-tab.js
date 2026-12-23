@@ -183,10 +183,16 @@ export function initImageTab(root) {
   const ckpt = el('select', { id: 'img-ckpt', 'aria-label': '그림 모델', onchange: () => { saveComfySettings({ ckpt: ckpt.value }); updateCastNote(); } });
   const ckptRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '그림 모델 (내 PC의 ComfyUI에 있는 것)'), ckpt);
   // 기준 그림을 읽는 크기: 작게 하면 빠르고 메모리를 덜 쓰지만 생김새의 잔 부분을 덜 지킨다
-  const refSize = el('select', { id: 'img-refsize', 'aria-label': '기준 그림을 읽는 크기', onchange: () => saveComfySettings({ refMegapixels: Number(refSize.value) }) },
-    el('option', { value: '1' }, '또렷하게 (기본)'), el('option', { value: '0.5' }, '보통'), el('option', { value: '0.25' }, '빠르게 (작게 읽음)'));
-  refSize.value = ['1', '0.5', '0.25'].includes(String(loadComfySettings().refMegapixels)) ? String(loadComfySettings().refMegapixels) : '1';
-  const refRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '캐릭터 기준 그림을 읽는 크기'), refSize);
+  // 자동: 그래픽 카드가 없으면(CPU) 빠르게, 있으면 또렷하게. 어느 쪽이든 원래 그림보다 크게 읽지는 않는다
+  const refSize = el('select', { id: 'img-refsize', 'aria-label': '기준 그림을 읽는 크기', onchange: () => { saveComfySettings({ refMegapixels: refSize.value === 'auto' ? null : Number(refSize.value) }); updateRefNote(comfyInfo()); } },
+    el('option', { value: 'auto' }, '자동 (그래픽 카드가 없으면 빠르게)'), el('option', { value: '1' }, '또렷하게'), el('option', { value: '0.5' }, '보통'), el('option', { value: '0.25' }, '빠르게 (작게 읽음)'));
+  refSize.value = ['1', '0.5', '0.25'].includes(String(loadComfySettings().refMegapixels)) ? String(loadComfySettings().refMegapixels) : 'auto';
+  const refNote = el('span', { class: 'hint', id: 'img-refsize-note' });
+  const refRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '캐릭터 기준 그림을 읽는 크기'), refSize, refNote);
+  // 그래픽 카드 없는 PC에서 「자동」이면 작게 읽는다는 것을 알려 준다
+  const updateRefNote = (info) => {
+    refNote.textContent = refSize.value === 'auto' && info?.deviceType === 'cpu' ? '그래픽 카드 없이(CPU) 도는 ComfyUI라 512×512 크기로 작게 읽어 빠르게 그립니다.' : '';
+  };
   const fillCheckpoints = (info) => {
     const list = info?.lists?.checkpoints || [];
     const klein = findKleinModels(info).ready;
@@ -197,6 +203,7 @@ export function initImageTab(root) {
     const chosen = pickImageModel(info);
     if (chosen) ckpt.value = chosen.kind === 'klein' ? KLEIN_ID : chosen.name;
     refRow.hidden = state.engine !== 'comfy' || !klein;
+    updateRefNote(info);
     updateCastNote();
   };
   bus.on('comfy:changed', fillCheckpoints);

@@ -185,8 +185,39 @@ export const KLEIN_FILES = [
     match: /flux[-_.]?2[-_.]?vae[^/\\]*\.safetensors$/i,
   },
 ];
+/**
+ * 그래픽 카드 없이(--cpu) ComfyUI 를 켤 때 함께 붙여야 하는 옵션. 개발 환경의 CPU 숫자는 모두 이 옵션으로 쟀다.
+ * --fp8_e4m3fn-unet: 그리는 모델을 8비트로 들고 있는다(없으면 영상 모델을 32비트로 풀어 메모리 15GB 에서 꺼졌다, 12/17).
+ * --cache-none: 작업이 끝나면 모델을 내려놓는다(없으면 글 이해 모델과 그리는 모델을 함께 들고 있다 메모리가 넘쳤다).
+ * 윈도우 설치 도구(tools/windows/setup.py 의 CPU_FLAGS)도 같은 옵션을 붙인다 — 점검이 맞춰 본다.
+ */
+export const CPU_FLAGS = ['--fp8_e4m3fn-unet', '--cache-none'];
+
 /** 한 번에 참고할 수 있는 그림 수 */
 export const KLEIN_MAX_REFS = 4;
+/** 그래픽 카드가 없을 때(ComfyUI가 CPU로 돌 때) 기준 그림을 읽는 크기. 100만 화소 단위(1 = 1024×1024) — 0.25 는 512×512 */
+export const REF_MP_CPU = 0.25;
+
+/**
+ * 기준 그림을 읽을 크기(100만 화소 단위). 설정값이 숫자면 그대로, 비었거나 'auto' 면
+ * 그래픽 카드가 없을 때 REF_MP_CPU, 있을 때 1.
+ */
+export function refMegapixelsFor(setting, deviceType) {
+  const n = Number(setting);
+  if (n > 0) return n;
+  return deviceType === 'cpu' ? REF_MP_CPU : 1;
+}
+
+/**
+ * 기준 그림을 원래 크기보다 키우지 않는다. 키워 읽으면 모델이 볼 조각만 늘어 그리는 시간이 길어진다
+ * (FLUX.2 klein 은 16×16 화소마다 조각 하나 — 512×512 그림을 1024×1024 로 키우면 1024 조각 → 4096 조각).
+ * ComfyUI 가 받는 가장 작은 값은 0.01.
+ */
+export function fitRefMegapixels(want, width, height) {
+  if (!(width > 0 && height > 0)) return want;
+  const own = Math.floor(((width * height) / 1048576) * 100 + 1e-6) / 100;
+  return Math.max(0.01, Math.min(want, own));
+}
 
 /** 연결 정보에서 FLUX.2 klein 4B 파일을 찾는다. */
 export function findKleinModels(info) {
@@ -205,6 +236,7 @@ const r16 = (n) => Math.max(256, Math.round(n / 16) * 16);
  * 글 → 그림, 또는 참고 그림(캐릭터 기준 그림)을 보고 그리기 (FLUX.2 klein 4B, 4번 그리기).
  * refs 는 uploadImage 가 돌려준 파일 이름들. 프롬프트에서는 순서대로 image 1, image 2 … 로 부른다.
  * 참고 그림은 refMegapixels(100만 화소 단위) 크기로 줄여서 읽는다. 클수록 생김새를 잘 지키지만 느리고 메모리를 더 쓴다.
+ * refMegapixels 는 숫자 하나(모든 그림에 같게) 또는 그림마다 하나씩의 배열.
  */
 export function kleinImage({ models, prompt, refs = [], width, height, steps = 4, seed = 0, refMegapixels = 1 }) {
   const w = r16(width);
@@ -222,7 +254,8 @@ export function kleinImage({ models, prompt, refs = [], width, height, steps = 4
   refs.slice(0, KLEIN_MAX_REFS).forEach((image, i) => {
     const b = 20 + i * 10;
     wf[b] = { class_type: 'LoadImage', inputs: { image } };
-    wf[b + 1] = { class_type: 'ImageScaleToTotalPixels', inputs: { image: [String(b), 0], upscale_method: 'lanczos', megapixels: refMegapixels, resolution_steps: 16 } };
+    const megapixels = Array.isArray(refMegapixels) ? refMegapixels[i] ?? 1 : refMegapixels;
+    wf[b + 1] = { class_type: 'ImageScaleToTotalPixels', inputs: { image: [String(b), 0], upscale_method: 'lanczos', megapixels, resolution_steps: 16 } };
     wf[b + 2] = { class_type: 'VAEEncode', inputs: { pixels: [String(b + 1), 0], vae: ['3', 0] } };
     wf[b + 3] = { class_type: 'ReferenceLatent', inputs: { conditioning: positive, latent: [String(b + 2), 0] } };
     wf[b + 4] = { class_type: 'ReferenceLatent', inputs: { conditioning: negative, latent: [String(b + 2), 0] } };

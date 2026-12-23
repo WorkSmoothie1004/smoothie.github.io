@@ -3,11 +3,23 @@
 //  - FLUX.2 klein 4B: 캐릭터 기준 그림을 보고 그릴 수 있다(생김새가 그대로 유지된다). 글만으로도 그린다.
 //  - 체크포인트(SD 1.5·SDXL 등 한 파일짜리 모델): 글만으로 그린다.
 import { ensureComfy, runWorkflow, uploadImage, loadComfySettings } from './comfy.js';
-import { textToImage, kleinImage, findKleinModels, KLEIN_MAX_REFS } from './comfy-workflows.js';
+import { textToImage, kleinImage, findKleinModels, KLEIN_MAX_REFS, refMegapixelsFor, fitRefMegapixels } from './comfy-workflows.js';
 import { blobHash } from '../lib/util.js';
 
 /** 모델 고르기 목록에서 FLUX.2 klein 을 가리키는 값 */
 export const KLEIN_ID = '@flux2-klein';
+
+/** 그림의 가로·세로. 읽지 못하면 [0, 0] (그때는 고른 크기 그대로 읽힌다) */
+async function imageSize(blob) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const size = [bmp.width, bmp.height];
+    bmp.close();
+    return size;
+  } catch {
+    return [0, 0];
+  }
+}
 
 /** 고른 체크포인트가 목록에 있으면 그것을, 없으면 첫 번째를 쓴다. */
 export function pickCheckpoint(info, wanted = loadComfySettings().ckpt) {
@@ -68,13 +80,17 @@ export const comfyEngine = {
     let wf;
     if (model.kind === 'klein') {
       const names = [];
+      const sizes = [];
+      // 그래픽 카드가 없으면(CPU) 작게 읽는다. 어느 쪽이든 원래 크기보다는 키우지 않는다
+      const want = refMegapixelsFor(s.refMegapixels, info.deviceType);
       for (const blob of refs.slice(0, KLEIN_MAX_REFS)) {
+        sizes.push(fitRefMegapixels(want, ...(await imageSize(blob))));
         onStatus?.(`캐릭터 기준 그림을 내 PC로 보내는 중… (${names.length + 1}/${Math.min(refs.length, KLEIN_MAX_REFS)})`);
         // 같은 그림은 같은 이름으로 올라가게 한다 (ComfyUI가 이미 읽어 둔 것을 다시 쓴다)
         const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
         names.push(await uploadImage(info.url, blob, `smoothie-ref-${await blobHash(blob)}.${ext}`, { signal }));
       }
-      wf = kleinImage({ models: model.models, prompt, refs: names, width, height, seed, refMegapixels: Number(s.refMegapixels) > 0 ? Number(s.refMegapixels) : 1 });
+      wf = kleinImage({ models: model.models, prompt, refs: names, width, height, seed, refMegapixels: sizes });
     } else {
       wf = textToImage({ ckpt: model.name, prompt, width, height, seed, steps: Number(s.imgSteps) || 25, cfg: Number(s.imgCfg) || 7 });
     }

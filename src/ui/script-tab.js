@@ -8,6 +8,7 @@ import { narrate, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_MODEL_MB, TTS_LICE
 import { newShot, newTrack, newCaption, layout } from '../video/timeline.js';
 import { state, ASPECTS, touchShots, touchAudio, touchCaptions, touchOutput } from '../state.js';
 import { thumbUrlById } from '../lib/assets.js';
+import { comfyInfo } from '../engines/comfy.js';
 import { generateImage, prepareImagePrompt, STYLES, sizeIdForAspect } from './image-tab.js';
 import { addNarrationAsset } from './cards.js';
 import { SHOT_MAX } from './scene-tab.js';
@@ -112,7 +113,9 @@ export function initScriptTab(root) {
   function paintEngine() {
     aspect.value = state.output.aspect;
     engineNote.textContent = `장면 그림은 이미지 탭에서 고른 엔진(지금: ${ENGINE_NAMES[state.engine] || state.engine})으로 그립니다.`
-      + (state.engine === 'cloud' ? ' 무료 클라우드는 한 장에 1분 가까이 기다릴 수 있고, 캐릭터는 설명만 보고 그려 장면마다 조금씩 달라집니다. 생김새를 똑같이 지키려면 「내 PC」 엔진을 쓰세요.' : '');
+      + (state.engine === 'cloud' ? ' 무료 클라우드는 한 장에 1분 가까이 기다릴 수 있고, 캐릭터는 설명만 보고 그려 장면마다 조금씩 달라집니다. 생김새를 똑같이 지키려면 「내 PC」 엔진을 쓰세요.' : '')
+      // 그래픽 카드 없는 PC: 미리 알려 둔다 (숫자는 개발용 서버에서 잰 것 — ROADMAP 12/23)
+      + (state.engine === 'comfy' && comfyInfo()?.deviceType === 'cpu' ? ' 지금 연결된 내 PC는 그래픽 카드 없이(CPU) 돌아 장면 그림 한 장에 몇 분에서 10분 넘게 걸립니다(개발용 서버 4코어에서 720×1280 한 장 약 11분). 캐릭터 기준 그림은 자동으로 작게 읽어 빠르게 그리고, 목소리는 그동안 함께 만듭니다.' : '');
   }
 
   const stateLabel = { wait: '기다리는 중', draw: '그림 그리는 중', voice: '목소리 만드는 중', done: '완료', fail: '멈춤' };
@@ -414,6 +417,7 @@ export function initScriptTab(root) {
 
   bus.on('characters:changed', () => { if (!ui.ctrl) render(); });
   bus.on('output:changed', paintEngine);
+  bus.on('comfy:changed', paintEngine);
   paintEngine();
   render();
   return { shown: () => { paintEngine(); if (!ui.ctrl) render(); } };

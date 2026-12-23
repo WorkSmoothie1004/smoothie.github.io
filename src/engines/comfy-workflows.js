@@ -193,6 +193,23 @@ export const KLEIN_FILES = [
  */
 export const CPU_FLAGS = ['--fp8_e4m3fn-unet', '--cache-none'];
 
+/**
+ * 그래픽 카드 없는 PC(CPU)에서 그림을 그릴 때 가로·세로에 곱하는 비율. 그리는 계산은 그림 조각 수에 따라 늘어
+ * 3/4 로 줄이면 조각이 거의 절반이 된다. (12/23 실측은 ROADMAP 「그래픽 카드 없는 PC — 장면 크기」)
+ */
+export const CPU_IMAGE_SCALE = 0.75;
+
+/**
+ * 실제로 그릴 크기. 그래픽 카드 없이 도는 ComfyUI 이고 설정이 'full'(항상 고른 크기)이 아니면 가로·세로를
+ * CPU_IMAGE_SCALE 배로 줄인다(16의 배수로 반올림, 256 아래로는 줄이지 않음). 그 밖에는 그대로.
+ * 예) 720×1280 → 544×960, 1280×720 → 960×544, 1024×1024 → 768×768
+ */
+export function imageSizeFor(width, height, setting, deviceType) {
+  if (deviceType !== 'cpu' || setting === 'full') return { width, height };
+  const f = (v) => Math.max(256, Math.round((v * CPU_IMAGE_SCALE) / 16) * 16);
+  return { width: f(width), height: f(height) };
+}
+
 /** 한 번에 참고할 수 있는 그림 수 */
 export const KLEIN_MAX_REFS = 4;
 /** 그래픽 카드가 없을 때(ComfyUI가 CPU로 돌 때) 기준 그림을 읽는 크기. 100만 화소 단위(1 = 1024×1024) — 0.25 는 512×512 */

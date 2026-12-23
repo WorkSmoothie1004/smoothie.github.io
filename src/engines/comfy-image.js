@@ -3,7 +3,7 @@
 //  - FLUX.2 klein 4B: 캐릭터 기준 그림을 보고 그릴 수 있다(생김새가 그대로 유지된다). 글만으로도 그린다.
 //  - 체크포인트(SD 1.5·SDXL 등 한 파일짜리 모델): 글만으로 그린다.
 import { ensureComfy, runWorkflow, uploadImage, loadComfySettings } from './comfy.js';
-import { textToImage, kleinImage, findKleinModels, KLEIN_MAX_REFS, refMegapixelsFor, fitRefMegapixels } from './comfy-workflows.js';
+import { textToImage, kleinImage, findKleinModels, KLEIN_MAX_REFS, refMegapixelsFor, imageSizeFor, fitRefMegapixels } from './comfy-workflows.js';
 import { blobHash } from '../lib/util.js';
 
 /** 모델 고르기 목록에서 FLUX.2 klein 을 가리키는 값 */
@@ -68,12 +68,15 @@ export const comfyEngine = {
   },
 
   /**
-   * @param {{prompt:string,width:number,height:number,seed:number,signal?:AbortSignal,onStatus?:Function,refs?:Blob[]}} opts
+   * @param {{prompt:string,width:number,height:number,seed:number,signal?:AbortSignal,onStatus?:Function,refs?:Blob[],fit?:boolean}} opts
    *   refs: 참고할 그림(캐릭터 기준 그림). 프롬프트에서는 순서대로 image 1, image 2 … 로 부른다.
+   *   fit: 고른 크기(16:9 등)로 그리는 경우. 그래픽 카드가 없으면 「그림 크기」 설정대로 줄여 그린다.
+   *        영상 크기에 맞춰야 하는 그림(AI 영상 첫 장면)처럼 크기를 직접 정한 경우에는 false.
    * @returns {Promise<Blob>}
    */
-  async generate({ prompt, width, height, seed, signal, onStatus, refs = [] }) {
+  async generate({ prompt, width, height, seed, signal, onStatus, refs = [], fit = false }) {
     const info = await ensureComfy({ signal, onStatus });
+    if (fit) ({ width, height } = imageSizeFor(width, height, loadComfySettings().cpuSize, info.deviceType));
     const model = pickImageModel(info, { needReference: refs.length > 0 });
     if (!model) throw new Error('ComfyUI에 그림 모델이 없습니다. models/checkpoints 폴더에 모델 파일을 넣어 주세요.');
     const s = loadComfySettings();

@@ -5,7 +5,7 @@ import { cloudEngine } from '../engines/cloud.js';
 import { localEngine } from '../engines/sdturbo.js';
 import { comfyEngine, pickImageModel, KLEIN_ID } from '../engines/comfy-image.js';
 import { comfyInfo, loadComfySettings, saveComfySettings, localAccessState, addressKind } from '../engines/comfy.js';
-import { findKleinModels } from '../engines/comfy-workflows.js';
+import { findKleinModels, imageSizeFor } from '../engines/comfy-workflows.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { listCharacters, findMentions, castPrompt, MAX_CAST } from '../lib/characters.js';
 import { state, saveState } from '../state.js';
@@ -56,7 +56,8 @@ export async function generateImage({ prompt, styleId = 'none', sizeId = '16:9',
   }
   const { fullPrompt, refs, cast } = prep;
   if (prep.promptEn) extra = { promptEn: prep.promptEn, ...extra };
-  const blob = await engine.generate({ prompt: fullPrompt, width: size.width, height: size.height, seed, signal, onStatus, refs });
+  // fit: 고른 크기로 그리는 경우(크기를 직접 주지 않음) — 내 PC 엔진은 그래픽 카드가 없으면 줄여 그린다
+  const blob = await engine.generate({ prompt: fullPrompt, width: size.width, height: size.height, seed, signal, onStatus, refs, fit: !(width && height) });
   const meta = { prompt, style: prep.styleId, seed, engine: engine.id, source: 'generated', ...extra };
   if (cast) {
     meta.promptEn = cast.prompt;
@@ -178,7 +179,7 @@ export function initImageTab(root) {
       )
     );
 
-  const sizeRow = chipRow(IMAGE_SIZES, () => ui.size, (v) => (ui.size = v));
+  const sizeRow = chipRow(IMAGE_SIZES, () => ui.size, (v) => { ui.size = v; updateCpuNote(comfyInfo()); });
   // 내 PC 엔진: ComfyUI에 있는 그림 모델 중 하나를 고른다. FLUX.2 klein 이 있으면 맨 위에 둔다(캐릭터 기준 그림을 볼 수 있는 모델).
   const ckpt = el('select', { id: 'img-ckpt', 'aria-label': '그림 모델', onchange: () => { saveComfySettings({ ckpt: ckpt.value }); updateCastNote(); } });
   const ckptRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '그림 모델 (내 PC의 ComfyUI에 있는 것)'), ckpt);
@@ -189,6 +190,19 @@ export function initImageTab(root) {
   refSize.value = ['1', '0.5', '0.25'].includes(String(loadComfySettings().refMegapixels)) ? String(loadComfySettings().refMegapixels) : 'auto';
   const refNote = el('span', { class: 'hint', id: 'img-refsize-note' });
   const refRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '캐릭터 기준 그림을 읽는 크기'), refSize, refNote);
+  // 그래픽 카드 없는 PC에서 그릴 크기: 자동이면 고른 크기의 3/4로 그린다(그리는 계산이 거의 절반)
+  const cpuSize = el('select', { id: 'img-cpusize', 'aria-label': '그래픽 카드가 없을 때 그림 크기', onchange: () => { saveComfySettings({ cpuSize: cpuSize.value === 'full' ? 'full' : null }); updateCpuNote(comfyInfo()); } },
+    el('option', { value: 'auto' }, '자동 (3/4 크기로 빠르게)'), el('option', { value: 'full' }, '고른 크기 그대로 (느림)'));
+  cpuSize.value = loadComfySettings().cpuSize === 'full' ? 'full' : 'auto';
+  const cpuNote = el('span', { class: 'hint', id: 'img-cpusize-note' });
+  const cpuRow = el('label', { class: 'mini-field', id: 'img-cpusize-row', hidden: true }, el('span', {}, '그래픽 카드가 없을 때 그림 크기'), cpuSize, cpuNote);
+  const updateCpuNote = (info) => {
+    const cpu = state.engine === 'comfy' && info?.deviceType === 'cpu';
+    cpuRow.hidden = !cpu;
+    const chosen = IMAGE_SIZES.find((x) => x.id === ui.size) || IMAGE_SIZES[0];
+    const real = imageSizeFor(chosen.width, chosen.height, cpuSize.value, info?.deviceType);
+    cpuNote.textContent = cpu && cpuSize.value === 'auto' ? `그래픽 카드 없이(CPU) 도는 ComfyUI라 ${chosen.width}×${chosen.height} 대신 ${real.width}×${real.height} 크기로 그립니다.` : '';
+  };
   // 그래픽 카드 없는 PC에서 「자동」이면 작게 읽는다는 것을 알려 준다
   const updateRefNote = (info) => {
     refNote.textContent = refSize.value === 'auto' && info?.deviceType === 'cpu' ? '그래픽 카드 없이(CPU) 도는 ComfyUI라 512×512 크기로 작게 읽어 빠르게 그립니다.' : '';
@@ -204,6 +218,7 @@ export function initImageTab(root) {
     if (chosen) ckpt.value = chosen.kind === 'klein' ? KLEIN_ID : chosen.name;
     refRow.hidden = state.engine !== 'comfy' || !klein;
     updateRefNote(info);
+    updateCpuNote(info);
     updateCastNote();
   };
   bus.on('comfy:changed', fillCheckpoints);
@@ -246,6 +261,7 @@ export function initImageTab(root) {
     sizeRow.classList.toggle('disabled', state.engine === 'local');
     ckptRow.hidden = state.engine !== 'comfy';
     refRow.hidden = true;
+    cpuRow.hidden = true;
     updateCastNote();
     saveState();
     if (state.engine === 'local') {
@@ -300,6 +316,7 @@ export function initImageTab(root) {
       ),
       ckptRow,
       refRow,
+      cpuRow,
       engineNote,
       goBtn,
       cancelBtn,

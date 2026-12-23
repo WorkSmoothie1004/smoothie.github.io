@@ -945,7 +945,7 @@ await step('그래픽 카드 없는 PC: 캐릭터 기준 그림을 자동으로 
     await waitText('#img-refsize-note', /그래픽 카드 없이\(CPU\).*512×512/);
     // 대본 탭도 장면 그림이 오래 걸린다고 미리 알려 준다
     await page.click('.tabs button[data-tab=script]');
-    await waitText('#script-engine-note', /그래픽 카드 없이\(CPU\).*약 11분/);
+    await waitText('#script-engine-note', /그래픽 카드 없이\(CPU\).*약 8분.*3\/4 크기/);
     await page.click('.tabs button[data-tab=image]');
     await draw();
     assert(scales() === '0.25', '그래픽 카드 없는 PC에서 작게 읽지 않음: ' + scales());
@@ -988,6 +988,60 @@ await step('그래픽 카드 없는 PC: 캐릭터 기준 그림을 자동으로 
     mock.state.cpu = false;
     await page.evaluate((v) => { const s = JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}'); s.refMegapixels = v; localStorage.setItem('smoothie:comfy:v1', JSON.stringify(s)); }, before);
     await reconnect(/연결됨 · Mock RTX/);
+    await page.click('#tab-image .engine-chips [data-id="cloud"]');
+  }
+});
+
+await step('그래픽 카드 없는 PC: 장면 그림을 고른 크기의 3/4로 그리고, 크기를 직접 정한 그림(AI 영상 첫 장면)은 그대로 그린다', async () => {
+  const latent = () => { const n = Object.values(lastJob()).find((x) => x.class_type === 'EmptyFlux2LatentImage'); return n ? `${n.inputs.width}x${n.inputs.height}` : 'none'; };
+  const draw = async () => { const n = await cardCount('#img-results'); await page.click('#img-generate'); await waitCard(n); };
+  const reconnect = async (chip) => { await page.click('.tabs button[data-tab=ai]'); await page.click('#ai-connect'); await waitText('#ai-conn-chip', chip); await page.click('.tabs button[data-tab=image]'); };
+  const before = await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}').cpuSize ?? null);
+  const savedKlein = mock.state.klein;
+  mock.state.klein = true;
+  try {
+    await reconnect(/연결됨 · Mock RTX/);
+    await page.click('#tab-image .engine-chips [data-id="comfy"]');
+    await page.waitForFunction(() => document.querySelector('#img-ckpt').options.length === 3);
+    await page.selectOption('#img-ckpt', '@flux2-klein');
+    await page.click('#tab-image .chips [data-id="16:9"]');
+    await page.fill('#img-prompt', 'a quiet lake at dawn');
+    // 그래픽 카드가 있으면: 고른 크기 그대로, 고르는 칸도 숨긴다
+    await draw();
+    assert(latent() === '1280x720', '그래픽 카드가 있는데 크기를 바꿈: ' + latent());
+    assert(await page.isHidden('#img-cpusize-row'), '그래픽 카드가 있는데 「그래픽 카드가 없을 때 그림 크기」가 보임');
+    // 그래픽 카드 없음 + 자동: 3/4 (960×544), 그렇게 한다고 알려 준다. 화면비를 바꾸면 안내도 따라 바뀐다
+    mock.state.cpu = true;
+    await reconnect(/CPU \(그래픽 카드 없음\)/);
+    await page.waitForFunction(() => !document.querySelector('#img-cpusize-row').hidden);
+    assert((await page.inputValue('#img-cpusize')) === 'auto', '기본값이 자동이 아님');
+    await waitText('#img-cpusize-note', /1280×720 대신 960×544 크기로/);
+    await draw();
+    assert(latent() === '960x544', 'CPU 자동인데 3/4로 그리지 않음: ' + latent());
+    await page.click('#tab-image .chips [data-id="9:16"]');
+    await waitText('#img-cpusize-note', /720×1280 대신 544×960 크기로/);
+    await draw();
+    assert(latent() === '544x960', '세로 그림을 3/4로 그리지 않음: ' + latent());
+    // 「고른 크기 그대로」: 줄이지 않고 안내도 지운다(설정에 남는다)
+    await page.selectOption('#img-cpusize', 'full');
+    assert((await page.textContent('#img-cpusize-note')) === '', '고른 크기 그대로인데 줄인다는 안내가 남음');
+    assert(await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1')).cpuSize) === 'full', '「고른 크기 그대로」가 저장되지 않음');
+    await draw();
+    assert(latent() === '720x1280', '「고른 크기 그대로」인데 줄임: ' + latent());
+    await page.selectOption('#img-cpusize', 'auto');
+    // 크기를 직접 정한 그림(AI 영상의 첫 장면 — 영상 크기에 맞춘다)은 CPU 자동이어도 줄이지 않는다
+    const jobs = mock.state.prompts.length;
+    await page.evaluate(async () => {
+      const { generateImage } = await import('./src/ui/image-tab.js');
+      await generateImage({ prompt: 'a quiet lake at dawn', engineId: 'comfy', width: 832, height: 480, seed: 5 });
+    });
+    assert(mock.state.prompts.length === jobs + 1 && latent() === '832x480', '크기를 직접 정한 그림을 줄임: ' + latent());
+  } finally {
+    mock.state.klein = savedKlein;
+    mock.state.cpu = false;
+    await page.evaluate((v) => { const s = JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}'); s.cpuSize = v; localStorage.setItem('smoothie:comfy:v1', JSON.stringify(s)); }, before);
+    await reconnect(/연결됨 · Mock RTX/);
+    await page.click('#tab-image .chips [data-id="16:9"]');
     await page.click('#tab-image .engine-chips [data-id="cloud"]');
   }
 });

@@ -3,8 +3,8 @@ import { el, bus, toast, randomSeed } from '../lib/util.js';
 import { listAssets, addImageAsset, thumbUrlById } from '../lib/assets.js';
 import { cloudEngine } from '../engines/cloud.js';
 import { localEngine } from '../engines/sdturbo.js';
-import { comfyEngine, pickImageModel, KLEIN_ID } from '../engines/comfy-image.js';
-import { comfyInfo, loadComfySettings, saveComfySettings, localAccessState, addressKind } from '../engines/comfy.js';
+import { comfyEngine, pickImageModel, KLEIN_ID, warmImageModel } from '../engines/comfy-image.js';
+import { comfyInfo, loadComfySettings, saveComfySettings, localAccessState, addressKind, warmState, warmMessage } from '../engines/comfy.js';
 import { findKleinModels, imageSizeFor } from '../engines/comfy-workflows.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { listCharacters, findMentions, castPrompt, MAX_CAST } from '../lib/characters.js';
@@ -222,6 +222,18 @@ export function initImageTab(root) {
     updateCastNote();
   };
   bus.on('comfy:changed', fillCheckpoints);
+  // 모델 미리 읽기(첫 그림 빠르게) — 「내 PC」 엔진일 때만 보인다
+  const warmLine = el('p', { class: 'hint', id: 'img-warm', 'aria-live': 'polite', hidden: true });
+  const paintWarm = (w = warmState()) => {
+    const text = state.engine === 'comfy' && w.kind === 'klein' ? warmMessage(w) : '';
+    warmLine.hidden = !text;
+    warmLine.textContent = text;
+    warmLine.classList.toggle('warn', w.state === 'failed');
+  };
+  bus.on('comfy:warm', paintWarm);
+  // 이 탭을 보고 있을 때 연결되면(다른 탭에서 연결해 둔 채 넘어온 경우는 shown) 미리 읽기를 보낸다
+  bus.on('comfy:changed', (info) => { if (info && state.engine === 'comfy' && root.classList.contains('active')) warmImageModel(); });
+  bus.on('tab:shown', (name) => { if (name === 'image' && state.engine === 'comfy') warmImageModel(); });
 
   /** 프롬프트에 @캐릭터가 있으면, 이번 엔진이 기준 그림을 보고 그리는지 설명만 보내는지 미리 알려 준다 */
   function updateCastNote() {
@@ -263,6 +275,7 @@ export function initImageTab(root) {
     refRow.hidden = true;
     cpuRow.hidden = true;
     updateCastNote();
+    paintWarm();
     saveState();
     if (state.engine === 'local') {
       const res = await localEngine.check();
@@ -280,7 +293,7 @@ export function initImageTab(root) {
       if (!res.ok) {
         engineNote.textContent = `⚠ ${res.reason}${res.info ? '' : ' 「AI 영상」 탭에서 연결을 먼저 확인해 주세요.'}`;
         engineNote.classList.add('warn');
-      }
+      } else if (root.classList.contains('active')) warmImageModel();
     }
   };
 
@@ -318,6 +331,7 @@ export function initImageTab(root) {
       refRow,
       cpuRow,
       engineNote,
+      warmLine,
       goBtn,
       cancelBtn,
       status

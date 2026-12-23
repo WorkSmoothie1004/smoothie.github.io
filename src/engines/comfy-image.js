@@ -2,8 +2,8 @@
 // 모델은 두 가지를 쓸 수 있다.
 //  - FLUX.2 klein 4B: 캐릭터 기준 그림을 보고 그릴 수 있다(생김새가 그대로 유지된다). 글만으로도 그린다.
 //  - 체크포인트(SD 1.5·SDXL 등 한 파일짜리 모델): 글만으로 그린다.
-import { ensureComfy, runWorkflow, uploadImage, loadComfySettings } from './comfy.js';
-import { textToImage, kleinImage, findKleinModels, KLEIN_MAX_REFS, refMegapixelsFor, imageSizeFor, fitRefMegapixels } from './comfy-workflows.js';
+import { ensureComfy, runWorkflow, uploadImage, loadComfySettings, comfyInfo, warmUp } from './comfy.js';
+import { textToImage, kleinImage, kleinWarmup, findKleinModels, KLEIN_MAX_REFS, refMegapixelsFor, imageSizeFor, fitRefMegapixels } from './comfy-workflows.js';
 import { blobHash } from '../lib/util.js';
 
 /** 모델 고르기 목록에서 FLUX.2 klein 을 가리키는 값 */
@@ -38,6 +38,20 @@ export function pickImageModel(info, { wanted = loadComfySettings().ckpt, needRe
   if (klein.ready && (needReference || wanted === KLEIN_ID || !ckpts.includes(wanted))) return { kind: 'klein', models: klein };
   const name = pickCheckpoint(info, wanted);
   return name ? { kind: 'ckpt', name } : null;
+}
+
+/**
+ * 연결돼 있고 이번에 FLUX.2 klein 으로 그리게 되면, 프롬프트를 쓰는 동안 같은 파일을 미리 읽혀 둔다(첫 그림 빠르게).
+ * needReference: 캐릭터 기준 그림을 볼 일이 있으면(대본) 고른 체크포인트가 있어도 klein 을 쓰게 되므로 true.
+ * 체크포인트 모델은 미리 읽지 않는다.
+ */
+export function warmImageModel({ needReference = false } = {}) {
+  const info = comfyInfo();
+  if (!info) return;
+  const model = pickImageModel(info, { needReference });
+  if (model?.kind !== 'klein') return;
+  const { unet, clip, vae } = model.models;
+  warmUp('klein', ['klein', unet, clip, vae].join('|'), () => kleinWarmup({ models: model.models }));
 }
 
 export const comfyEngine = {

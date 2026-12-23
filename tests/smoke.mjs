@@ -54,7 +54,8 @@ page.on('requestfailed', (r) => { failedRequests.push(`${r.url().slice(0, 300)} 
 // 가짜 ComfyUI를 일부러 꺼 두거나 막아 둔 동안 브라우저가 남기는 연결 실패 기록은 오류로 치지 않는다(앱이 안내문으로 처리한다)
 page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource|net::ERR/.test(m.text()) && !m.text().includes(mockHost)) errors.push(m.text()); });
 // 내 PC 주소의 기본값(8188)에 진짜 ComfyUI가 떠 있어도 점검이 흔들리지 않게, 처음부터 가짜 서버를 가리키게 한다
-await ctx.addInitScript((u) => { if (!localStorage.getItem('smoothie:comfy:v1')) localStorage.setItem('smoothie:comfy:v1', JSON.stringify({ url: u })); }, mock.url);
+// 모델 미리 읽기(warmup)는 연결할 때 저절로 작업을 하나 보내 다른 단계의 작업 수 세기를 흔들므로 꺼 두고, 따로 한 단계에서 켜서 본다
+await ctx.addInitScript((u) => { if (!localStorage.getItem('smoothie:comfy:v1')) localStorage.setItem('smoothie:comfy:v1', JSON.stringify({ url: u, warmup: false })); }, mock.url);
 if (!ONLINE) await page.route((u) => !/^http:\/\/127\.0\.0\.1/.test(u.href), (r) => r.abort());
 
 // ── 페이지 안에서 쓰는 도우미
@@ -126,7 +127,8 @@ await step('앱이 오류 없이 열린다', async () => {
   await page.waitForFunction(() => window.__smoothie?.stage);
   const info = await page.evaluate(() => ({ renderer: !!window.__smoothie.stage.renderer, err: window.__smoothie.stage.error }));
   assert(info.renderer, 'WebGL2 렌더러 생성 실패: ' + info.err);
-  await page.evaluate(() => { localStorage.clear(); });
+  // 지난 실행의 흔적을 지우고, 시작 설정(가짜 ComfyUI 주소, 미리 읽기 끔)만 다시 넣는다
+  await page.evaluate((u) => { localStorage.clear(); localStorage.setItem('smoothie:comfy:v1', JSON.stringify({ url: u, warmup: false })); }, mock.url);
   for (const t of ['character', 'script', 'video', 'ai', 'scene', 'gallery', 'image']) { await page.click(`.tabs button[data-tab=${t}]`); assert(await page.isVisible(`#tab-${t}`), `${t} 탭이 보이지 않음`); }
   assert(!errors.length, '콘솔 오류: ' + errors.join(' | '));
 });
@@ -2569,6 +2571,107 @@ await step('AI 영상: 영상 풀기 — 작은 VAE가 있으면 마지막 풀�
   await page.click('#ai-connect');
   await page.waitForFunction(() => !!document.querySelector('#ai-tae-missing'));
   await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+});
+
+await step('내 PC 연결: 연결하면 프롬프트를 쓰는 동안 모델을 미리 읽어 두고(같은 모델은 한 번만), 끄면 보내지 않는다', async () => {
+  // 다른 단계의 작업이 섞이지 않게 새 가짜 ComfyUI로 본다
+  const wm = await startMockComfy();
+  Object.assign(wm.state, { cors: new URL(url).origin, models: true, fastUnet: true, tae: true, klein: true, pollsBeforeDone: 0 });
+  const engineBefore = await page.evaluate(() => window.__smoothie.state.engine);
+  const setWarmup = (on) => page.evaluate((on) => {
+    const s = JSON.parse(localStorage.getItem('smoothie:comfy:v1') || '{}');
+    s.warmup = on;
+    localStorage.setItem('smoothie:comfy:v1', JSON.stringify(s));
+    document.querySelector('#ai-warmup').checked = on; // change 를 일으키지 않고 칸만 맞춘다
+  }, on);
+  const until = async (fn, what) => {
+    for (let i = 0; i < 400 && !fn(); i++) await new Promise((r) => setTimeout(r, 25));
+    assert(fn(), what);
+  };
+  const vaes = (wf) => Object.values(wf).filter((n) => n.class_type === 'VAELoader').map((n) => n.inputs.vae_name);
+  try {
+    await aiReady();
+    await page.click('#ai-mode [data-id="wan"]');
+    await page.click('#ai-speed [data-id="fast"]');
+    await page.click('#ai-decode [data-id="fast"]');
+    assert(!(await page.isChecked('#ai-warmup')), '점검은 미리 읽기를 끈 채로 시작해야 함');
+    await setWarmup(true);
+    // ① 연결하면 진짜 영상 작업과 같은 「모델 읽기」 노드만 돌리는 작업을 하나 보낸다(그리지도 풀지도 않는다)
+    await page.fill('#ai-url', wm.url);
+    await page.click('#ai-connect');
+    await waitText('#ai-warm', /영상 모델을 미리 읽어 두었습니다/);
+    assert(wm.state.prompts.length === 1, '미리 읽기 작업을 한 번 보내야 함: ' + wm.state.prompts.length);
+    let wf = wm.state.prompts[0].workflow;
+    const kinds = new Set(Object.values(wf).map((n) => n.class_type));
+    assert([...kinds].every((k) => ['UNETLoader', 'CLIPLoader', 'VAELoader', 'PreviewAny'].includes(k)), '미리 읽기에 읽기 말고 다른 일이 섞임: ' + [...kinds]);
+    assert(Object.entries(wf).filter(([, n]) => n.class_type === 'PreviewAny').every(([, n]) => wf[n.inputs.source[0]]), '읽은 모델을 받는 노드가 없는 노드를 가리킴');
+    assert(nodeOf(wf, 'UNETLoader').inputs.unet_name === 'Wan2_2-TI2V-5B-FastWanFullAttn_bf16.safetensors', '진짜 작업(빠르게)과 다른 영상 모델을 읽음: ' + nodeOf(wf, 'UNETLoader').inputs.unet_name);
+    assert(vaes(wf).includes('lighttaew2_2.safetensors') && vaes(wf).includes('wan2.2_vae.safetensors'), '진짜 작업과 같은 VAE 둘을 읽지 않음: ' + vaes(wf));
+    assert(nodeOf(wf, 'CLIPLoader').inputs.type === 'wan', '영상용 글 이해 모델을 읽지 않음');
+    assert(!wm.state.uploads.length, '미리 읽기에 그림을 올림');
+    // ② 같은 모델이면 다시 연결하거나 탭을 오가도 다시 보내지 않는다
+    await page.click('#ai-connect');
+    await page.waitForFunction(() => document.querySelector('#ai-conn-chip').textContent.startsWith('연결됨'));
+    await page.click('.tabs button[data-tab=gallery]');
+    await page.click('.tabs button[data-tab=ai]');
+    await page.waitForTimeout(600);
+    assert(wm.state.prompts.length === 1, '같은 모델을 또 미리 읽음: ' + wm.state.prompts.length);
+    // ③ 다른 파일을 고르면(깨끗하게 = 원래 VAE로만 풀기) 그 묶음을 읽어 둔다
+    await page.click('#ai-decode [data-id="clean"]');
+    await until(() => wm.state.prompts.length === 2, '고른 파일이 바뀌었는데 미리 읽지 않음');
+    wf = wm.state.prompts[1].workflow;
+    assert(!vaes(wf).includes('lighttaew2_2.safetensors'), '깨끗하게인데 작은 VAE를 읽음');
+    await waitText('#ai-warm', /두었습니다/);
+    // ④ 대본 탭(「내 PC」 엔진): 장면 그림 모델(FLUX.2 klein)을 미리 읽는다 — 한 번만
+    await page.click('.tabs button[data-tab=image]');
+    await page.click('#tab-image .engine-chips [data-id="comfy"]');
+    await page.click('.tabs button[data-tab=script]');
+    await waitText('#script-warm', /그림 모델을 미리 읽어 두었습니다/);
+    const kleins = wm.state.prompts.filter((p) => nodeOf(p.workflow, 'CLIPLoader')?.inputs.type === 'flux2');
+    assert(kleins.length === 1, '그림 모델 미리 읽기를 한 번 보내야 함: ' + kleins.length);
+    const kw = kleins[0].workflow;
+    assert(Object.values(kw).every((n) => ['UNETLoader', 'CLIPLoader', 'VAELoader', 'PreviewAny'].includes(n.class_type)), '그림 미리 읽기에 읽기 말고 다른 일이 섞임');
+    assert(nodeOf(kw, 'UNETLoader').inputs.unet_name.includes('klein'), '그림 모델(FLUX.2 klein)을 읽지 않음');
+    // ⑤ 미리 읽기에 쓰는 노드(PreviewAny)가 없는 옛 ComfyUI에는 보내지 않는다
+    let sent = wm.state.prompts.length;
+    wm.state.oldComfy = true;
+    await page.click('.tabs button[data-tab=ai]');
+    await page.click('#ai-connect');
+    await page.waitForFunction(() => document.querySelector('#ai-conn-chip').textContent.startsWith('연결됨'));
+    await page.click('#ai-speed [data-id="normal"]');
+    await page.waitForTimeout(600);
+    assert(wm.state.prompts.length === sent, '옛 ComfyUI에 미리 읽기를 보냄');
+    wm.state.oldComfy = false;
+    await page.click('#ai-connect');
+    await page.waitForFunction(() => document.querySelector('#ai-conn-chip').textContent.startsWith('연결됨'));
+    await until(() => wm.state.prompts.length === sent + 1, '다시 새 ComfyUI가 되었는데 (꼼꼼하게) 영상 모델을 미리 읽지 않음');
+    await waitText('#ai-warm', /두었습니다/);
+    // ⑥ 끄면 파일을 바꿔도 보내지 않는다
+    await page.click('#ai-speed [data-id="fast"]');
+    await page.click('#ai-decode [data-id="fast"]');
+    sent = wm.state.prompts.length;
+    // 끄기 칸은 접힌 「고급 설정」 안에 있다 — 펼쳐서 사용자처럼 누른다
+    await page.evaluate(() => { document.querySelector('#ai-warmup').closest('details').open = true; });
+    await page.uncheck('#ai-warmup');
+    await page.evaluate(() => { document.querySelector('#ai-warmup').closest('details').open = false; });
+    assert((await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1')).warmup)) === false, '끈 것을 저장하지 않음');
+    await page.click('#ai-speed [data-id="normal"]'); // 꼼꼼하게 + 빠른 풀기: 아직 읽은 적 없는 묶음
+    await page.waitForTimeout(600);
+    assert(wm.state.prompts.length === sent, '꺼 두었는데 미리 읽기를 보냄');
+  } finally {
+    await setWarmup(false);
+    await page.click('.tabs button[data-tab=ai]');
+    await page.click('#ai-speed [data-id="fast"]');
+    await page.click('#ai-decode [data-id="fast"]');
+    await page.fill('#ai-url', mock.url);
+    await page.click('#ai-connect');
+    await page.waitForFunction(() => document.querySelector('#ai-conn-chip').textContent.startsWith('연결됨'));
+    if (engineBefore !== 'comfy') {
+      await page.click('.tabs button[data-tab=image]');
+      await page.click(`#tab-image .engine-chips [data-id="${engineBefore}"]`);
+    }
+    wm.close();
+  }
 });
 
 await step('여러 스레드: 머리글을 못 고치는 곳(GitHub Pages)에서는 서비스 워커로 격리하고 다른 사이트 요청은 건드리지 않는다. 서비스 워커를 못 쓰면 새로 고치지 않고 그대로 돈다', async () => {

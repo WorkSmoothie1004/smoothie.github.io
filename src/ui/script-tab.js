@@ -8,7 +8,8 @@ import { narrate, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_MODEL_MB, TTS_LICE
 import { newShot, newTrack, newCaption, layout } from '../video/timeline.js';
 import { state, ASPECTS, touchShots, touchAudio, touchCaptions, touchOutput } from '../state.js';
 import { thumbUrlById } from '../lib/assets.js';
-import { comfyInfo } from '../engines/comfy.js';
+import { comfyInfo, warmState, warmMessage } from '../engines/comfy.js';
+import { warmImageModel } from '../engines/comfy-image.js';
 import { generateImage, prepareImagePrompt, STYLES, sizeIdForAspect } from './image-tab.js';
 import { addNarrationAsset } from './cards.js';
 import { SHOT_MAX } from './scene-tab.js';
@@ -100,6 +101,18 @@ export function initScriptTab(root) {
   }, '🎞 씬빌더에서 보기');
   const status = el('p', { class: 'status-line', id: 'script-status', 'aria-live': 'polite' });
   const engineNote = el('p', { class: 'hint', id: 'script-engine-note' });
+  // 모델 미리 읽기(첫 장면 빠르게) — 「내 PC」 엔진일 때만 보인다
+  const warmLine = el('p', { class: 'hint', id: 'script-warm', 'aria-live': 'polite', hidden: true });
+  const paintWarm = (w = warmState()) => {
+    const text = state.engine === 'comfy' && w.kind === 'klein' ? warmMessage(w) : '';
+    warmLine.hidden = !text;
+    warmLine.textContent = text;
+    warmLine.classList.toggle('warn', w.state === 'failed');
+  };
+  bus.on('comfy:warm', paintWarm);
+  // 대본은 캐릭터 기준 그림을 보고 그리므로 고른 모델과 상관없이 FLUX.2 klein 을 미리 읽는다
+  const warmScenes = () => { if (state.engine === 'comfy' && !ui.ctrl) warmImageModel({ needReference: true }); };
+  bus.on('comfy:changed', (info) => { if (info && root.classList.contains('active')) warmScenes(); });
   const summary = el('span', { class: 'hint', id: 'script-summary' });
   const notes = el('ul', { class: 'script-notes', id: 'script-notes', hidden: true });
   const outline = el('div', { class: 'script-outline', id: 'script-outline' });
@@ -404,6 +417,7 @@ export function initScriptTab(root) {
       openBtn,
       status,
       engineNote,
+      warmLine,
       el('p', { class: 'hint' },
         `캐릭터의 목소리는 「캐릭터」 탭에서 고릅니다. 목소리는 이 브라우저 안에서 만들고(처음 한 번 약 ${TTS_MODEL_MB}MB 내려받기), 대본은 어디로도 보내지 않습니다. `,
         '목소리 모델에는 쓰임 조건이 있습니다: 다른 사람을 흉내 내거나 속이는 데 쓰면 안 되고, 기계가 만든 목소리라는 것을 숨기면 안 됩니다. ',
@@ -420,6 +434,6 @@ export function initScriptTab(root) {
   bus.on('comfy:changed', paintEngine);
   paintEngine();
   render();
-  return { shown: () => { paintEngine(); if (!ui.ctrl) render(); } };
+  return { shown: () => { paintEngine(); paintWarm(); warmScenes(); if (!ui.ctrl) render(); } };
 }
 

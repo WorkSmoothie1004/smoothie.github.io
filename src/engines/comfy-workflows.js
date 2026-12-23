@@ -164,6 +164,28 @@ export function wanImageToVideo({ models, image = null, prompt, negative = WAN_N
   return wf;
 }
 
+// ── 미리 읽어 두기 (첫 작업 빠르게)
+// ComfyUI를 켠 뒤 첫 작업은 모델 파일을 디스크에서 읽느라 몇 분 더 걸린다(12/24 CPU 실측: 영상 첫 작업 510.7초, 같은 작업 두 번째 314.6초).
+// 사용자가 프롬프트를 쓰는 동안 진짜 작업과 같은 「모델 읽기」 노드만 돌려 파일을 미리 읽혀 둔다. 그리지도 풀지도 않는다.
+// 읽은 결과는 PreviewAny(ComfyUI 기본 노드 「Preview as Text」 — 무엇이든 받아 글로 보여 주는 가장 가벼운 결과 노드)로 받는다.
+//  - 그래픽 카드 PC(기본 설정): 읽은 모델이 ComfyUI 안에 남아, 진짜 작업은 같은 읽기 노드를 건너뛴다(입력이 같으면 다시 돌리지 않는다).
+//  - CPU 켜는 옵션(--cache-none): 모델은 남지 않지만 파일이 운영 체제의 디스크 캐시에 올라와 진짜 작업이 빨리 읽는다.
+// 진짜 작업과 읽기 노드의 입력이 똑같아야 하므로 진짜 작업 구성에서 읽기 노드만 떼어 온다.
+export const WARMUP_NODE = 'PreviewAny';
+const LOADERS = new Set(['UNETLoader', 'UnetLoaderGGUF', 'CLIPLoader', 'VAELoader', 'LoraLoaderModelOnly']);
+function loadersOnly(full) {
+  const wf = {};
+  for (const [id, node] of Object.entries(full)) if (LOADERS.has(node.class_type)) wf[id] = node;
+  let next = 90;
+  for (const id of Object.keys(wf)) wf[String(next++)] = { class_type: WARMUP_NODE, inputs: { source: [id, 0] } };
+  return wf;
+}
+
+/** 영상 작업(Wan 2.2)과 같은 파일 — 영상 모델(빠른 영상 파일·LoRA 포함)·글 이해 모델·VAE·작은 VAE — 을 읽기만 한다 */
+export function wanWarmup({ models, fast = null, tae = null }) {
+  return loadersOnly(wanImageToVideo({ models, prompt: '', width: 32, height: 32, length: 1, steps: 1, seed: 0, fast, tae }));
+}
+
 // ── 캐릭터를 지키는 그림 모델: FLUX.2 klein 4B (Apache-2.0, 합쳐서 약 12GB)
 // ComfyUI에 들어 있는 공식 예제 "FLUX.2 Klein 4B Distilled" 의 글→그림·그림 고치기(참고 그림) 구성을 그대로 따랐다.
 // 2026-12 ComfyUI 0.49.0 에서 그래픽 카드 없이(CPU) 실제로 돌려 확인했다: 글만으로 그리기, 참고 그림 1장·2장으로 그리기.
@@ -290,6 +312,11 @@ export function kleinImage({ models, prompt, refs = [], width, height, steps = 4
     13: { class_type: 'SaveImage', inputs: { images: ['12', 0], filename_prefix: 'smoothie/image' } },
   });
   return wf;
+}
+
+/** 캐릭터 그림(FLUX.2 klein)과 같은 파일 — 그림 모델·글 이해 모델·VAE — 을 읽기만 한다 */
+export function kleinWarmup({ models }) {
+  return loadersOnly(kleinImage({ models, prompt: '', width: 256, height: 256, steps: 1, seed: 0 }));
 }
 
 /** 글 → 그림 (체크포인트 한 파일짜리 모델: SD 1.5·SDXL 등) */

@@ -12,7 +12,7 @@ import { initScriptTab } from './ui/script-tab.js';
 import { initGalleryTab } from './ui/gallery-tab.js';
 import { ensureIsolation } from './lib/isolation.js';
 
-export const VERSION = '0.17.0';
+export const VERSION = '0.18.0';
 const TABS = ['image', 'character', 'script', 'video', 'ai', 'scene', 'gallery'];
 
 // 여러 스레드로 돌 수 있게 교차 출처 격리를 켠다. 처음 한 번 새로 고칠 때는 앱을 그리지 않고 기다린다.
@@ -44,6 +44,7 @@ function showTab(name) {
   if (name === 'character') character.shown();
   if (name === 'script') script.shown();
   if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
+  bus.emit('tab:shown', name);
 }
 
 for (const b of $$('.tabs button')) b.addEventListener('click', () => showTab(b.dataset.tab));

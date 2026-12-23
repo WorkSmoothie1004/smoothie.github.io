@@ -4,10 +4,11 @@ import { listAssets, getAsset, addVideoAsset, addImageAsset, thumbUrlById } from
 import {
   DEFAULT_URL, normalizeUrl, launchCommand, loadComfySettings, saveComfySettings, addressKind,
   refreshComfy, ensureComfy, comfyInfo, runWorkflow, uploadImage, localAccessState,
+  warmUp, warmState, warmupOn, warmMessage,
 } from '../engines/comfy.js';
 import {
   WAN_FILES, FAST_WAN_FILE, FAST_STEPS, TAE_FILE, CPU_FLAGS, VIDEO_SIZES, VIDEO_LENGTHS, VIDEO_PARTS, VIDEO_FPS, DRAFT_STEPS, draftSizeOf,
-  findWanModels, findKleinModels, wanImageToVideo, testVideo, parseWorkflow, fillWorkflow,
+  findWanModels, findKleinModels, wanImageToVideo, wanWarmup, testVideo, parseWorkflow, fillWorkflow,
 } from '../engines/comfy-workflows.js';
 import { findMentions, castPrompt } from '../lib/characters.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
@@ -78,6 +79,15 @@ export function initAiTab(root) {
   const connStatus = el('p', { class: 'hint', id: 'ai-conn-status', 'aria-live': 'polite' });
   // 그래픽 카드 없이 도는 ComfyUI 가 메모리를 아끼는 옵션 없이 켜졌을 때의 안내
   const cpuFlags = el('p', { class: 'hint warn', id: 'ai-cpu-flags', hidden: true });
+  // 모델 미리 읽기(첫 작업 빠르게)의 진행 — comfy.js 의 warmUp
+  const warmLine = el('p', { class: 'hint', id: 'ai-warm', 'aria-live': 'polite', hidden: true });
+  const paintWarm = (w = warmState()) => {
+    const text = warmMessage(w);
+    warmLine.hidden = !text;
+    warmLine.textContent = text;
+    warmLine.classList.toggle('warn', w.state === 'failed');
+  };
+  bus.on('comfy:warm', paintWarm);
   const modelList = el('ul', { class: 'check-list', id: 'ai-models', hidden: true });
   const testBtn = el('button', { class: 'btn btn-small', id: 'ai-test', title: '모델 파일 없이도 됩니다. 그림 한 장을 내 PC로 보내 1초짜리 영상으로 돌려받아 봅니다.', onclick: runTest }, '🔌 연결 시험 (모델 없이)');
 
@@ -167,6 +177,26 @@ export function initAiTab(root) {
   }
   bus.on('comfy:changed', (info) => { if (info) showConn(info); });
 
+  // 이번 영상에 쓸 빠른 영상 파일·작은 VAE. 진짜 작업과 미리 읽기가 같은 파일을 고르도록 한 곳에서 정한다
+  function wanOptions(models) {
+    return {
+      fast: ui.speed === 'fast' && models.fastReady ? models.fastPick : null,
+      tae: ui.decode === 'fast' ? models.tae : null,
+    };
+  }
+
+  // 연결돼 있고 영상 모델이 다 있으면, 프롬프트를 쓰는 동안 같은 파일을 미리 읽혀 둔다(첫 작업 빠르게).
+  // 연결된 뒤에만 보낸다 — 페이지를 열기만 해서는 내 PC로 아무것도 보내지 않는다.
+  function warmVideo() {
+    const info = comfyInfo();
+    if (!info || ui.mode !== 'wan' || ui.busy) return;
+    const models = findWanModels(info);
+    if (!models.ready) return;
+    const { fast, tae } = wanOptions(models);
+    const key = ['wan', fast?.unet || models.gguf || models.unet, fast?.lora || '', models.clip, models.vae, tae || ''].join('|');
+    warmUp('wan', key, () => wanWarmup({ models, fast, tae }));
+  }
+
   async function connect({ quiet = false } = {}) {
     const url = normalizeUrl(urlInput.value);
     if (!url) { showConn(null, new Error('주소를 읽지 못했습니다. 예) http://127.0.0.1:8188')); return null; }
@@ -179,6 +209,7 @@ export function initAiTab(root) {
       const info = await refreshComfy({ url, onStatus: (s) => (connStatus.textContent = s) });
       showConn(info);
       if (!quiet) toast('내 PC의 ComfyUI에 연결했습니다', 'ok');
+      warmVideo();
       return info;
     } catch (e) {
       showConn(null, e);
@@ -194,7 +225,7 @@ export function initAiTab(root) {
     { id: 'custom', name: '🧩 내 워크플로', hint: 'ComfyUI에서 직접 짠 작업(워크플로)을 올려 두고, 여기서 프롬프트와 시작 이미지만 바꿔 가며 돌립니다. 다른 영상·그림 모델도 쓸 수 있습니다.' },
   ];
   const modeHint = el('p', { class: 'hint' });
-  const modeRow = el('div', { class: 'seg seg-2', role: 'tablist', id: 'ai-mode' }, modes.map((m) => el('button', { role: 'tab', dataset: { id: m.id }, onclick: () => { ui.mode = m.id; saveComfySettings({ mode: m.id }); sync(); } }, m.name)));
+  const modeRow = el('div', { class: 'seg seg-2', role: 'tablist', id: 'ai-mode' }, modes.map((m) => el('button', { role: 'tab', dataset: { id: m.id }, onclick: () => { ui.mode = m.id; saveComfySettings({ mode: m.id }); sync(); warmVideo(); } }, m.name)));
 
   // ── 시작 이미지
   const slotImg = el('img', { alt: '시작 이미지', hidden: true });
@@ -242,7 +273,7 @@ export function initAiTab(root) {
   const speedRow = chipRow('ai-speed', [
     { id: 'fast', name: '⚡ 빠르게', title: `FastWan — ${FAST_STEPS}번만 그립니다` },
     { id: 'normal', name: '꼼꼼하게', title: '원래 모델 — 고급 설정의 그리는 횟수만큼(기본 20번)' },
-  ], () => ui.speed, (v) => { ui.speed = v; saveComfySettings({ speed: v }); syncSpeed(); syncLong(); });
+  ], () => ui.speed, (v) => { ui.speed = v; saveComfySettings({ speed: v }); syncSpeed(); syncLong(); warmVideo(); });
   function syncSpeed() {
     const m = ui.models;
     // 그래픽 카드 없는 PC에서 LoRA를 덧입히면 메모리가 크게 는다(개발용 서버 13GB 한도에서 두 번 꺼짐, 12/20)
@@ -267,7 +298,7 @@ export function initAiTab(root) {
   const decodeRow = chipRow('ai-decode', [
     { id: 'fast', name: '⚡ 빠르게', title: `작은 VAE(${TAE_FILE.file})로 풉니다` },
     { id: 'clean', name: '깨끗하게', title: '원래 VAE로 풉니다' },
-  ], () => ui.decode, (v) => { ui.decode = v; saveComfySettings({ decode: v }); syncDecode(); });
+  ], () => ui.decode, (v) => { ui.decode = v; saveComfySettings({ decode: v }); syncDecode(); warmVideo(); });
   function syncDecode() {
     const m = ui.models;
     decodeHint.classList.toggle('warn', ui.decode === 'fast' && !!m?.ready && !m.tae);
@@ -304,6 +335,7 @@ export function initAiTab(root) {
         : '더 긴 장면이 필요하면 조각 수를 늘리세요. 끝 장면에서 이어 만들어 씬빌더에 차례로 넣습니다.';
   }
   const steps = el('input', { type: 'number', id: 'ai-steps', min: 4, max: 50, value: Number(saved.steps) || 20, 'aria-label': '그리는 횟수', onchange: () => saveComfySettings({ steps: Number(steps.value) || 20 }) });
+  const warmToggle = el('input', { type: 'checkbox', id: 'ai-warmup', checked: warmupOn(), onchange: () => { saveComfySettings({ warmup: warmToggle.checked }); if (warmToggle.checked) warmVideo(); } });
   const seed = el('input', { type: 'number', id: 'ai-seed', min: 0, max: 2147483647, value: randomSeed(), 'aria-label': '시드' });
   const wanBox = el(
     'div',
@@ -326,7 +358,8 @@ export function initAiTab(root) {
     partsHint,
     el('details', { class: 'guide' }, el('summary', {}, '고급 설정'),
       el('div', { class: 'row' },
-        el('label', { class: 'mini-field grow' }, el('span', {}, '그리는 횟수(steps) — 많을수록 또렷하고 느림. 「꼼꼼하게」에만 쓰입니다'), steps)))
+        el('label', { class: 'mini-field grow' }, el('span', {}, '그리는 횟수(steps) — 많을수록 또렷하고 느림. 「꼼꼼하게」에만 쓰입니다'), steps)),
+      el('label', { class: 'check' }, warmToggle, el('span', {}, '연결하면 모델을 미리 읽어 두기 — 프롬프트를 쓰는 동안 내 PC가 모델 파일을 읽어 두어 첫 작업이 빨라집니다')))
   );
 
   // ── 내 워크플로
@@ -443,13 +476,13 @@ export function initAiTab(root) {
       const size = draft ? draftSizeOf(full) : full;
       const fullSteps = Math.min(50, Math.max(4, Number(steps.value) || 20));
       // 빠르게: 빠른 영상 파일이 있으면 3번만 그린다. 없으면 꼼꼼하게로 만들고 알려 준다
-      const fast = wan && ui.speed === 'fast' && models.fastReady ? models.fastPick : null;
+      const fast = wan ? wanOptions(models).fast : null;
       if (wan && ui.speed === 'fast' && !fast) {
         toast(models.fastPick ? '이 ComfyUI에는 빠르게 만드는 기능이 없어 꼼꼼하게(느림)로 만듭니다. ComfyUI를 업데이트하면 빨라집니다.' : `빠른 영상 파일(${FAST_WAN_FILE.size})이 없어 꼼꼼하게(느림)로 만듭니다. 「처음이라면」 안내의 3번에서 받을 수 있습니다.`, 'warn', 7000);
       }
       const useSteps = fast ? FAST_STEPS : draft ? Math.min(fullSteps, DRAFT_STEPS) : fullSteps;
       // 영상 풀기: 작은 VAE 파일이 있으면 그것으로 푼다. 없으면 원래 VAE로 풀고 알려 준다
-      const tae = wan && ui.decode === 'fast' ? models.tae : null;
+      const tae = wan ? wanOptions(models).tae : null;
       if (wan && ui.decode === 'fast' && !tae) toast(`작은 VAE 파일(${TAE_FILE.size})이 없어 원래 VAE로 풉니다(느림). 「처음이라면」 안내의 3번에서 받을 수 있습니다.`, 'warn');
       const seedValue = opts.seed ?? (Number(seed.value) || randomSeed());
       const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -624,6 +657,7 @@ export function initAiTab(root) {
         el('div', { class: 'row tight' }, urlInput, connBtn),
         connStatus,
         cpuFlags,
+        warmLine,
         modelList,
         el('div', { class: 'row' }, testBtn),
         guide),
@@ -700,7 +734,8 @@ export function initAiTab(root) {
   // 주소가 이 PC를 가리키고 이미 허용돼 있으면 조용히 한 번 연결해 본다(허용 창을 갑자기 띄우지 않으려고 물어볼 상태면 건너뛴다)
   return {
     async autoConnect() {
-      if (comfyInfo() || ui.busy) return;
+      if (comfyInfo()) return warmVideo();
+      if (ui.busy) return;
       if (addressKind(location.origin) === 'public' && (await localAccessState(normalizeUrl(urlInput.value) || DEFAULT_URL)) !== 'granted') return;
       const info = await connect({ quiet: true });
       if (!info) { connStatus.textContent = ''; connStatus.classList.remove('warn'); guide.open = false; }

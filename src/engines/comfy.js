@@ -10,7 +10,7 @@ import { sleep, uid, bus } from '../lib/util.js';
 const KEY = 'smoothie:comfy:v1';
 export const DEFAULT_URL = 'http://127.0.0.1:8188';
 const NODE_CLASSES = ['CheckpointLoaderSimple', 'UNETLoader', 'UnetLoaderGGUF', 'CLIPLoader', 'VAELoader', 'Wan22ImageToVideoLatent', 'CreateVideo', 'SaveVideo', 'RepeatImageBatch', 'ReferenceLatent', 'Flux2Scheduler', 'EmptyFlux2LatentImage',
-  'LoraLoaderModelOnly', 'RandomNoise', 'CFGGuider', 'KSamplerSelect', 'ManualSigmas', 'SamplerCustomAdvanced'];
+  'LoraLoaderModelOnly', 'RandomNoise', 'CFGGuider', 'KSamplerSelect', 'ManualSigmas', 'SamplerCustomAdvanced', 'PreviewAny'];
 const VIDEO_EXT = /\.(mp4|webm|mov|mkv|m4v)$/i;
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
 
@@ -434,4 +434,103 @@ export async function ensureComfy(opts = {}) {
   const want = normalizeUrl(opts.url ?? loadComfySettings().url) || DEFAULT_URL;
   if (current && current.url === want) return current;
   return refreshComfy({ ...opts, url: want });
+}
+
+// ── 미리 읽어 두기 (첫 작업 빠르게)
+// ComfyUI를 켠 뒤 첫 작업은 모델 파일을 디스크에서 읽느라 몇 분 더 걸린다. 연결한 뒤 사용자가 프롬프트를 쓰는 동안
+// 진짜 작업과 같은 「모델 읽기」 노드만 돌리는 작업(comfy-workflows.js 의 wanWarmup·kleinWarmup)을 하나 보내 미리 읽혀 둔다.
+// 그 작업에 쓰는 PreviewAny 노드가 없는 옛 ComfyUI에는 보내지 않는다.
+// 같은 모델 묶음(key)은 한 페이지에서 한 번만 읽힌다(실패하면 한 번 더). 탭을 오갈 때마다 몇 분짜리 읽기를
+// 되풀이하지 않으려는 것이다 — 그래서 영상 모델을 읽은 뒤 그림 모델을 읽으면(16GB PC에서는 둘을 함께
+// 캐시에 두지 못한다) 영상 모델은 다음 영상 작업이 다시 읽는다.
+// ComfyUI가 이미 다른 작업을 하고 있으면 보내지 않는다(그 작업이 모델을 읽는다). 끄려면 설정 warmup: false.
+let warm = { key: null, kind: null, state: 'idle', promptId: null, started: 0, seconds: null, error: null };
+let pendingWarm = null;
+let warmStarting = false; // 줄 확인·그림 올리기를 기다리는 동안 두 번 보내지 않게
+const warmTries = new Map(); // key → 보낸 횟수
+const warmDone = new Set(); // 이 페이지에서 다 읽힌 key
+export const warmState = () => ({ ...warm });
+const setWarm = (patch) => {
+  warm = { ...warm, ...patch };
+  bus.emit('comfy:warm', warmState());
+};
+
+/** 미리 읽기를 켜 두었는지 (기본 켬) */
+export const warmupOn = () => loadComfySettings().warmup !== false;
+
+/**
+ * @param {string} kind 'wan'(영상) · 'klein'(캐릭터 그림) — 화면에 보여 줄 이름을 가리는 데 쓴다
+ * @param {string} key 모델 묶음을 가리는 글(파일 이름들). 같은 key 는 다시 보내지 않는다
+ * @param {(base:string)=>Promise<object>|object} makeWorkflow 보낼 작업
+ * @returns {Promise<boolean>} 보냈으면 true
+ */
+export async function warmUp(kind, key, makeWorkflow) {
+  const base = current?.url;
+  if (!base || !warmupOn() || !current.nodes?.PreviewAny) return false;
+  if (warmDone.has(key) || (warmTries.get(key) || 0) >= 2) return false; // 같은 묶음은 한 번(실패하면 한 번 더)
+  if (warm.state === 'running' || warmStarting) {
+    // 하나씩만. 다른 묶음을 원하면 지금 것이 끝난 뒤 보낸다(마지막으로 원한 것 하나만 기억)
+    if (warm.key !== key) pendingWarm = [kind, key, makeWorkflow];
+    return false;
+  }
+  warmStarting = true;
+  try {
+    const q = await (await request(base, '/queue', {}, 8000)).json();
+    if ((q.queue_running || []).length || (q.queue_pending || []).length) return false;
+    const workflow = await makeWorkflow(base);
+    warmTries.set(key, (warmTries.get(key) || 0) + 1);
+    setWarm({ key, kind, state: 'running', promptId: null, started: Date.now(), seconds: null, error: null });
+    const res = await request(base, '/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: workflow, client_id: 'smoothie-warmup-' + uid() }) }, 15000);
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.prompt_id) throw new Error(describeInvalid(body) || `ComfyUI가 미리 읽기 작업을 받지 않았습니다 (${res.status})`);
+    setWarm({ promptId: body.prompt_id });
+    watchWarm(base, body.prompt_id);
+    return true;
+  } catch (e) {
+    setWarm({ key, kind, state: 'failed', error: e.message || String(e) });
+    return false;
+  } finally {
+    warmStarting = false;
+  }
+}
+
+async function watchWarm(base, id) {
+  for (let i = 1; ; i++) {
+    await sleep(3000);
+    if (warm.promptId !== id) return; // 그새 다른 미리 읽기로 바뀜
+    try {
+      const entry = (await (await request(base, `/history/${id}`, {}, 15000)).json())[id];
+      if (!entry) {
+        // 기록에도 없고 줄에도 없으면 ComfyUI가 도중에 꺼졌다 켜진 것 — 그만 기다린다
+        if (i % 5 === 0) {
+          const q = await (await request(base, '/queue', {}, 8000)).json();
+          if (![...(q.queue_running || []), ...(q.queue_pending || [])].some((item) => item?.[1] === id)) {
+            return setWarm({ state: 'failed', error: 'ComfyUI가 도중에 다시 켜졌습니다' });
+          }
+        }
+        continue;
+      }
+      const ok = entry.status?.status_str === 'success';
+      if (ok) warmDone.add(warm.key);
+      setWarm(ok
+        ? { state: 'done', seconds: (Date.now() - warm.started) / 1000 }
+        : { state: 'failed', error: describeFailure(entry) || '미리 읽기 작업이 끝나지 못했습니다' });
+      const next = pendingWarm;
+      pendingWarm = null;
+      if (next) warmUp(...next);
+      return;
+    } catch {
+      // ComfyUI가 꺼졌거나 잠깐 대답이 없다 — 조금 뒤 다시 묻는다. 연결이 끊긴 채면 그만둔다
+      if (!current || current.url !== base) return setWarm({ state: 'failed', error: 'ComfyUI 연결이 끊겼습니다' });
+    }
+  }
+}
+
+/** 미리 읽기 상태를 화면에 보일 한 줄로. 보일 것이 없으면 '' */
+export function warmMessage(w = warmState()) {
+  const what = w.kind === 'wan' ? '영상' : '그림';
+  if (w.state === 'running') return `⏳ 내 PC가 ${what} 모델을 미리 읽고 있습니다. 그동안 프롬프트를 쓰세요 — 지금 만들기를 눌러도 이 일이 끝나는 대로 이어서 만듭니다.`;
+  if (w.state === 'done') return `✔ ${what} 모델을 미리 읽어 두었습니다 (${Math.round(w.seconds)}초). 첫 작업이 그만큼 빨라집니다.`;
+  if (w.state === 'failed') return `${what} 모델을 미리 읽지 못했습니다 (${w.error}). 만들 때 읽으므로 만드는 데는 지장이 없습니다.`;
+  return '';
 }

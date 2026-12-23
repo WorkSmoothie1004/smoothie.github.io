@@ -82,6 +82,8 @@ export function startMockComfy() {
         ReferenceLatent: { input: { required: { conditioning: ['CONDITIONING', {}] }, optional: { latent: ['LATENT', {}] } } },
         Flux2Scheduler: { input: { required: { steps: ['INT', {}], width: ['INT', {}], height: ['INT', {}] } } },
         EmptyFlux2LatentImage: { input: { required: { width: ['INT', {}], height: ['INT', {}], batch_size: ['INT', {}] } } },
+        // 진짜 /object_info/PreviewAny 와 같은 모양 (모델 미리 읽기에 쓴다)
+        PreviewAny: { input: { required: { source: ['*', {}] } }, output_node: true },
       }),
     };
     return table[cls] ? { [cls]: table[cls] } : {};

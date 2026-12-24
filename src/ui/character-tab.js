@@ -6,7 +6,7 @@ import { listCharacters, getCharacter, saveCharacter, removeCharacter, nameProbl
 import { narrate, ttsModelCached, TTS_VOICES, TTS_SPEEDS, TTS_MODEL_MB } from '../engines/tts.js';
 import { translatePrompt, hasKorean } from '../engines/translate.js';
 import { comfyInfo } from '../engines/comfy.js';
-import { KLEIN_FILES, findKleinModels } from '../engines/comfy-workflows.js';
+import { kleinFilesFor, findKleinModels } from '../engines/comfy-workflows.js';
 import { state } from '../state.js';
 import { pickImage, openLightbox, getAsset } from './cards.js';
 import { generateImage, translationNote } from './image-tab.js';
@@ -224,7 +224,8 @@ export function initCharacterTab(root) {
   function renderModel() {
     const info = comfyInfo();
     const m = findKleinModels(info);
-    const files = el('ul', { class: 'file-list' }, KLEIN_FILES.map((f) => {
+    // 그래픽 카드 없는 PC에는 글 이해 모델의 작은 판을 안내한다 (연결 전에는 원래 목록)
+    const files = el('ul', { class: 'file-list' }, kleinFilesFor(info?.deviceType).map((f) => {
       const have = info && m[f.key];
       return el('li', { class: have ? 'ok' : '' }, el('a', { href: f.url, target: '_blank', rel: 'noopener' }, f.file), ` (${f.size}) → `, el('code', {}, f.folder));
     }));
@@ -235,7 +236,7 @@ export function initCharacterTab(root) {
     else head = el('p', { class: 'hint', id: 'char-model-state' }, '내 PC에 아직 연결하지 않았습니다. 「AI 영상」 탭에서 「연결 확인」을 누르면 여기에 준비 상태가 보입니다.');
     modelBox.replaceChildren(
       el('div', { class: 'field-label box-title' }, '생김새를 똑같이 지키려면'),
-      el('p', { class: 'hint' }, '기준 그림을 보고 그리는 모델이 필요합니다. 무료 공개 모델 FLUX.2 klein 4B를 내 PC의 ComfyUI에 넣어 쓰세요(합쳐서 약 12GB, 그래픽 카드 권장). 무료 클라우드 엔진은 그림을 볼 수 없어 설명만 보냅니다 — 비슷하지만 매번 조금씩 달라집니다.'),
+      el('p', { class: 'hint', id: 'char-model-need' }, `기준 그림을 보고 그리는 모델이 필요합니다. 무료 공개 모델 FLUX.2 klein 4B를 내 PC의 ComfyUI에 넣어 쓰세요(${info?.deviceType === 'cpu' ? '그래픽 카드 없는 PC용 작은 판으로 합쳐서 약 8GB' : '합쳐서 약 12GB, 그래픽 카드 권장'}). 무료 클라우드 엔진은 그림을 볼 수 없어 설명만 보냅니다 — 비슷하지만 매번 조금씩 달라집니다.`),
       head,
       el('details', { class: 'guide' }, el('summary', {}, '모델 파일과 넣을 자리'), files,
         el('p', { class: 'hint' }, 'ComfyUI 설치와 연결 방법은 「AI 영상」 탭의 「처음이라면」에 있습니다.'))

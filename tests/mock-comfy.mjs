@@ -41,6 +41,7 @@ export function startMockComfy() {
     cors: null, // 허용할 사이트 주소. null 이면 막는다
     models: false, // Wan 2.2 파일이 들어 있는지
     klein: false, // FLUX.2 klein 4B 파일이 들어 있는지
+    kleinSmall: false, // 글 이해 모델의 작은 판(qwen_3_4b_fp4_flux2)도 들어 있는지 (klein 과 함께 쓴다)
     fast: false, // 빠른 영상(FastWan) LoRA 파일이 들어 있는지
     fastUnet: false, // FastWan을 미리 합친 모델 파일이 들어 있는지
     tae: false, // 빠른 풀기용 작은 VAE(lighttaew2_2)가 models/vae_approx 에 들어 있는지
@@ -65,7 +66,7 @@ export function startMockComfy() {
     const table = {
       CheckpointLoaderSimple: { input: { required: { ckpt_name: list(state.checkpoints) } } },
       UNETLoader: { input: { required: { unet_name: list([...(state.fastUnet ? [FAST_UNET] : []), ...files('unet')]), weight_dtype: list(['default']) } } },
-      CLIPLoader: { input: { required: { clip_name: list(files('clip')), type: list(state.oldComfy ? ['wan'] : ['wan', 'flux2']) } } },
+      CLIPLoader: { input: { required: { clip_name: list([...files('clip'), ...(state.klein && state.kleinSmall ? ['qwen_3_4b_fp4_flux2.safetensors'] : [])]), type: list(state.oldComfy ? ['wan'] : ['wan', 'flux2']) } } },
       // 새 형식(['COMBO', {options}])도 읽는지 보려고 VAE 목록은 새 형식으로 준다
       VAELoader: { input: { required: { vae_name: ['COMBO', { options: [...files('vae'), ...(state.tae ? ['lighttaew2_2.safetensors'] : []), 'pixel_space'] }] } } },
       Wan22ImageToVideoLatent: { input: { required: { vae: ['VAE', {}] } } },

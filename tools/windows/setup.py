@@ -51,12 +51,30 @@ MODELS = {
          'url': f'{HF}/black-forest-labs/FLUX.2-klein-4b-fp8/resolve/main/flux-2-klein-4b-fp8.safetensors'},
         {'file': 'qwen_3_4b.safetensors', 'folder': 'text_encoders', 'size': 8044982048,
          'sha256': '6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a',
-         'url': f'{HF}/Comfy-Org/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors'},
+         'url': f'{HF}/Comfy-Org/Flux-2-Klein-4B/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors'},
         {'file': 'flux2-vae.safetensors', 'folder': 'vae', 'size': 336211292,
          'sha256': '868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3',
-         'url': f'{HF}/Comfy-Org/flux2-klein/resolve/main/split_files/vae/flux2-vae.safetensors'},
+         'url': f'{HF}/Comfy-Org/Flux-2-Klein-4B/resolve/main/split_files/vae/flux2-vae.safetensors'},
     ],
 }
+# 그래픽 카드 없는 PC 는 캐릭터 그림의 글 이해 모델을 작은 판(4비트·8비트를 섞어 줄인 공식 배포)으로 받는다.
+# 원래 판(8GB)은 메모리 16GB 급에서 그림 모델과 함께 디스크 캐시에 남지 못해 그림마다 디스크에서 다시 읽었다(12/25 실측, ROADMAP).
+# 앱은 그래픽 카드 없이 도는 ComfyUI 에서 이 파일이 있으면 먼저 고른다(comfy-workflows.js 의 KLEIN_CLIP_SMALL).
+CPU_SMALLER = {
+    'qwen_3_4b.safetensors': {
+        'file': 'qwen_3_4b_fp4_flux2.safetensors', 'folder': 'text_encoders', 'size': 3848213998,
+        'sha256': '3eab03a77adb0ee5304a4e677d5c10ac22f9049c1d7c894adca4f8bb39206ca8',
+        'url': f'{HF}/Comfy-Org/Flux-2-Klein-4B/resolve/main/split_files/text_encoders/qwen_3_4b_fp4_flux2.safetensors'},
+}
+
+
+def catalog_for(catalog, gpu):
+    """그래픽 카드가 없으면(gpu == 'cpu') 작은 판이 있는 파일을 작은 판으로 바꾼 목록을 돌려준다."""
+    if gpu != 'cpu':
+        return catalog
+    return {group: [CPU_SMALLER.get(m['file'], m) for m in items] for group, items in catalog.items()}
+
+
 # 그래픽 카드 없는 PC용: 빠른 영상 LoRA 를 원래 5B 모델에 미리 합친 파일.
 # 앱은 이름에 fastwan 이 든 모델 파일이 있으면 LoRA 대신 그것을 「빠르게」에 쓴다(comfy-workflows.js 의 FAST_UNET).
 WAN_BASE = 'wan2.2_ti2v_5B_fp16.safetensors'
@@ -416,7 +434,7 @@ def run(argv=None):
     args = ap.parse_args(argv)
 
     if args.print_models:
-        print(json.dumps(MODELS))
+        print(json.dumps(catalog_for(MODELS, args.gpu)))
         return 0
     if not args.dir or not args.app:
         raise SetupError('--dir 와 --app 이 필요합니다.')
@@ -431,6 +449,7 @@ def run(argv=None):
     if args.models_json:
         with open(args.models_json, encoding='utf-8') as f:
             catalog = json.load(f)
+    catalog = catalog_for(catalog, args.gpu)
 
     if args.gpu.startswith('nvidia') and not args.no_gpu_check:
         say('그래픽 카드를 ComfyUI 가 쓸 수 있는지 확인합니다...')
@@ -469,6 +488,11 @@ def run(argv=None):
     say(f'  앱이 브라우저에서 열리면 [AI 영상] 탭에서 [연결 확인] 을 누르세요. 앱 주소: http://127.0.0.1:{APP_PORT}/')
     if 'kept' in results:
         say('  ! 이름이 같은 다른 모델 파일이 있어 건드리지 않은 것이 있습니다(위 안내 참고).')
+    if args.gpu == 'cpu':
+        for big, small in CPU_SMALLER.items():
+            old = os.path.join(models_dir, small['folder'], big)
+            if os.path.exists(old) and os.path.exists(os.path.join(models_dir, small['folder'], small['file'])):
+                say(f'  예전에 받은 {big} ({gb(os.path.getsize(old))}) 는 이제 쓰지 않습니다. 디스크가 모자라면 지워도 됩니다.')
     if not wanted:
         say('  모델을 받지 않았습니다. 나중에 설치 파일을 다시 실행하면 받을 수 있습니다.')
     return 0

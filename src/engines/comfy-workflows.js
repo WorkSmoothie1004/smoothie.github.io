@@ -198,15 +198,29 @@ export const KLEIN_FILES = [
   },
   {
     key: 'clip', label: '글 이해 모델', file: 'qwen_3_4b.safetensors', folder: 'models/text_encoders', size: '7.5GB',
-    url: `${HF}/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors`,
+    url: `${HF}/Flux-2-Klein-4B/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors`,
     match: /qwen_3_4b[^/\\]*\.safetensors$/i,
   },
   {
     key: 'vae', label: '화면 변환 모델(VAE)', file: 'flux2-vae.safetensors', folder: 'models/vae', size: '0.3GB',
-    url: `${HF}/flux2-klein/resolve/main/split_files/vae/flux2-vae.safetensors`,
+    url: `${HF}/Flux-2-Klein-4B/resolve/main/split_files/vae/flux2-vae.safetensors`,
     match: /flux[-_.]?2[-_.]?vae[^/\\]*\.safetensors$/i,
   },
 ];
+/**
+ * 글 이해 모델의 작은 판(4비트·8비트를 섞어 줄인 파일, 같은 저장소의 공식 배포). 그래픽 카드 없는 PC는 이것을 받고 먼저 고른다.
+ * 그림 한 장마다 이 모델을 다시 읽는데(--cache-none), 원래 판(7.5GB)은 메모리 16GB급에서 그림 모델과 함께 디스크 캐시에
+ * 남지 못해 매번 디스크에서 다시 읽었다. (12/25 실측은 ROADMAP 「캐릭터 그림 — 작은 글 이해 모델」)
+ */
+export const KLEIN_CLIP_SMALL = {
+  key: 'clip', label: '글 이해 모델 (작은 판)', file: 'qwen_3_4b_fp4_flux2.safetensors', folder: 'models/text_encoders', size: '3.6GB',
+  url: `${HF}/Flux-2-Klein-4B/resolve/main/split_files/text_encoders/qwen_3_4b_fp4_flux2.safetensors`,
+  match: /qwen_3_4b[^/\\]*fp4[^/\\]*\.safetensors$/i,
+};
+/** 이 PC에 받으라고 안내할 FLUX.2 klein 파일들. 그래픽 카드가 없으면(deviceType 'cpu') 글 이해 모델만 작은 판으로 바꾼다. */
+export function kleinFilesFor(deviceType) {
+  return deviceType === 'cpu' ? KLEIN_FILES.map((f) => (f.key === 'clip' ? KLEIN_CLIP_SMALL : f)) : KLEIN_FILES;
+}
 /**
  * 그래픽 카드 없이(--cpu) ComfyUI 를 켤 때 함께 붙여야 하는 옵션. 개발 환경의 CPU 숫자는 모두 이 옵션으로 쟀다.
  * --fp8_e4m3fn-unet: 그리는 모델을 8비트로 들고 있는다(없으면 영상 모델을 32비트로 풀어 메모리 15GB 에서 꺼졌다, 12/17).
@@ -258,12 +272,20 @@ export function fitRefMegapixels(want, width, height) {
   return Math.max(0.01, Math.min(want, own));
 }
 
-/** 연결 정보에서 FLUX.2 klein 4B 파일을 찾는다. */
+/**
+ * 연결 정보에서 FLUX.2 klein 4B 파일을 찾는다.
+ * 글 이해 모델은 원래 판과 작은 판(KLEIN_CLIP_SMALL) 어느 쪽이든 쓴다. 둘 다 있으면 그래픽 카드 없는 PC는 작은 판,
+ * 그 밖에는 원래 판을 고른다(작은 판을 그래픽 카드에서 돌려 본 적은 없다).
+ */
 export function findKleinModels(info) {
   const lists = info?.lists || {};
   const pick = (list, re) => (list || []).find((n) => re.test(n)) || null;
-  const found = { unet: pick(lists.unets, KLEIN_FILES[0].match), clip: pick(lists.clips, KLEIN_FILES[1].match), vae: pick(lists.vaes, KLEIN_FILES[2].match) };
-  const missing = KLEIN_FILES.filter((f) => !found[f.key]);
+  const clips = (lists.clips || []).filter((n) => KLEIN_FILES[1].match.test(n));
+  const small = clips.filter((n) => KLEIN_CLIP_SMALL.match.test(n));
+  const full = clips.filter((n) => !KLEIN_CLIP_SMALL.match.test(n));
+  const clip = (info?.deviceType === 'cpu' ? small[0] || full[0] : full[0] || small[0]) || null;
+  const found = { unet: pick(lists.unets, KLEIN_FILES[0].match), clip, vae: pick(lists.vaes, KLEIN_FILES[2].match) };
+  const missing = kleinFilesFor(info?.deviceType).filter((f) => !found[f.key]);
   const nodesMissing = ['ReferenceLatent', 'Flux2Scheduler', 'EmptyFlux2LatentImage'].filter((n) => !info?.nodes?.[n]);
   if (info && lists.clipTypes?.length && !lists.clipTypes.includes('flux2')) nodesMissing.push('CLIPLoader(flux2)');
   return { ...found, missing, nodesMissing, ready: !missing.length && !nodesMissing.length };

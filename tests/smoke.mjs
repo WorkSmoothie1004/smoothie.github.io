@@ -1048,6 +1048,55 @@ await step('그래픽 카드 없는 PC: 장면 그림을 고른 크기의 3/4로
   }
 });
 
+await step('그래픽 카드 없는 PC: 캐릭터 그림의 글 이해 모델은 작은 판이 있으면 그것으로 읽고, 캐릭터 탭도 작은 판을 안내한다 (그래픽 카드가 있으면 원래 판)', async () => {
+  const clipOf = () => Object.values(lastJob()).find((x) => x.class_type === 'CLIPLoader')?.inputs.clip_name;
+  const draw = async () => { const n = await cardCount('#img-results'); await page.click('#img-generate'); await waitCard(n); };
+  const reconnect = async (chip) => { await page.click('.tabs button[data-tab=ai]'); await page.click('#ai-connect'); await waitText('#ai-conn-chip', chip); };
+  const saved = { klein: mock.state.klein, kleinSmall: mock.state.kleinSmall };
+  try {
+    // 원래 판만 있는 그래픽 카드 없는 PC: 캐릭터 탭은 없는 파일 대신 작은 판을 받으라고 안내하지만, 있는 원래 판으로 그대로 그린다
+    Object.assign(mock.state, { klein: false, cpu: true });
+    await reconnect(/CPU \(그래픽 카드 없음\)/);
+    await page.click('.tabs button[data-tab=character]');
+    await waitText('#char-model-state', /FLUX\.2 klein 파일이 없습니다: flux-2-klein-4b-fp8\.safetensors, qwen_3_4b_fp4_flux2\.safetensors, flux2-vae\.safetensors/);
+    const links = await page.$$eval('#char-model .file-list a', (as) => as.map((a) => [a.textContent, a.href]));
+    assert(links[1][0] === 'qwen_3_4b_fp4_flux2.safetensors' && /Flux-2-Klein-4B\/resolve\/main\/split_files\/text_encoders\/qwen_3_4b_fp4_flux2\.safetensors$/.test(links[1][1]), '그래픽 카드 없는 PC에 작은 판을 안내하지 않음: ' + JSON.stringify(links));
+    await waitText('#char-model-need', /작은 판으로 합쳐서 약 8GB/);
+    mock.state.klein = true;
+    await reconnect(/CPU \(그래픽 카드 없음\)/);
+    await page.click('.tabs button[data-tab=character]');
+    await waitText('#char-model-state', /FLUX\.2 klein 이 준비돼 있습니다/);
+    await page.click('.tabs button[data-tab=image]');
+    await page.click('#tab-image .engine-chips [data-id="comfy"]');
+    await page.waitForFunction(() => document.querySelector('#img-ckpt').options.length === 3);
+    await page.selectOption('#img-ckpt', '@flux2-klein');
+    await page.fill('#img-prompt', 'a quiet lake at dawn');
+    await draw();
+    assert(clipOf() === 'qwen_3_4b.safetensors', '원래 판만 있는데 그것으로 그리지 않음: ' + clipOf());
+    // 둘 다 있으면: 그래픽 카드 없는 PC는 작은 판
+    mock.state.kleinSmall = true;
+    await reconnect(/CPU \(그래픽 카드 없음\)/);
+    await page.click('.tabs button[data-tab=image]');
+    await draw();
+    assert(clipOf() === 'qwen_3_4b_fp4_flux2.safetensors', '그래픽 카드 없는 PC인데 작은 판을 고르지 않음: ' + clipOf());
+    // 그래픽 카드가 있으면 원래 판 (작은 판을 그래픽 카드에서 돌려 본 적이 없다)
+    mock.state.cpu = false;
+    await reconnect(/연결됨 · Mock RTX/);
+    await page.click('.tabs button[data-tab=image]');
+    await draw();
+    assert(clipOf() === 'qwen_3_4b.safetensors', '그래픽 카드가 있는데 원래 판을 고르지 않음: ' + clipOf());
+    await page.click('.tabs button[data-tab=character]');
+    const named = await page.$$eval('#char-model .file-list a', (as) => as.map((a) => a.textContent));
+    assert(named[1] === 'qwen_3_4b.safetensors', '그래픽 카드가 있는데 작은 판을 안내함: ' + named.join(', '));
+    await waitText('#char-model-need', /합쳐서 약 12GB, 그래픽 카드 권장/);
+  } finally {
+    Object.assign(mock.state, saved, { cpu: false });
+    await reconnect(/연결됨 · Mock RTX/);
+    await page.click('.tabs button[data-tab=image]');
+    await page.click('#tab-image .engine-chips [data-id="cloud"]');
+  }
+});
+
 await step('AI 영상: @캐릭터를 쓰면 기준 그림으로 첫 장면을 그려서 시작한다', async () => {
   await setTranslations({ 'X가 손을 흔든다': 'X waves a hand' });
   mock.state.models = true;
@@ -2768,15 +2817,18 @@ await step('윈도우 설치 도구: 모델을 이어 받아 확인하고, 앱�
 
   // ② 설치 도구가 받는 모델이 앱이 찾는 모델과 같아야 한다 (이름·넣을 자리·주소)
   const listed = JSON.parse(py([path.join(win, 'setup.py'), '--print-models']).stdout);
-  const inApp = await page.evaluate(async () => { const m = await import('./src/engines/comfy-workflows.js'); return { video: [...m.WAN_FILES, m.FAST_WAN_FILE, m.TAE_FILE], image: m.KLEIN_FILES }; });
-  for (const group of ['video', 'image']) {
-    assert(listed[group].length === inApp[group].length, `${group} 모델 개수가 앱과 다름`);
-    for (const f of inApp[group]) {
-      const m = listed[group].find((x) => x.file === f.file);
-      assert(m && `models/${m.folder}` === f.folder && m.url === f.url, `설치 도구의 ${f.file} 이 앱과 다름`);
+  //    그래픽 카드 없는 PC(--gpu cpu)는 캐릭터 그림의 글 이해 모델을 작은 판으로 받는다 — 앱의 kleinFilesFor('cpu')와 같아야 한다
+  const listedCpu = JSON.parse(py([path.join(win, 'setup.py'), '--print-models', '--gpu', 'cpu']).stdout);
+  const inApp = await page.evaluate(async () => { const m = await import('./src/engines/comfy-workflows.js'); return { video: [...m.WAN_FILES, m.FAST_WAN_FILE, m.TAE_FILE], image: m.KLEIN_FILES, imageCpu: m.kleinFilesFor('cpu') }; });
+  for (const [group, list, files] of [['video', listed.video, inApp.video], ['image', listed.image, inApp.image], ['video(cpu)', listedCpu.video, inApp.video], ['image(cpu)', listedCpu.image, inApp.imageCpu]]) {
+    assert(list.length === files.length, `${group} 모델 개수가 앱과 다름`);
+    for (const f of files) {
+      const m = list.find((x) => x.file === f.file);
+      assert(m && `models/${m.folder}` === f.folder && m.url === f.url, `설치 도구의 ${group} ${f.file} 이 앱과 다름`);
       assert(m.size > 1e7 && /^[0-9a-f]{64}$/.test(m.sha256), `${f.file} 의 크기·해시가 없음`); // 가장 작은 것: 작은 VAE 46MB
     }
   }
+  assert(listedCpu.image.some((m) => m.file === 'qwen_3_4b_fp4_flux2.safetensors') && !listedCpu.image.some((m) => m.file === 'qwen_3_4b.safetensors'), '그래픽 카드 없는 PC에 글 이해 모델 원래 판을 받게 함');
 
   // ③ 가짜 모델 서버: 처음엔 3분의 1만 주고 끊는다. 다시 물으면 이어서 준다.
   const body = crypto.randomBytes(300000);

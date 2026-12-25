@@ -186,8 +186,8 @@ export function initImageTab(root) {
   // 기준 그림을 읽는 크기: 작게 하면 빠르고 메모리를 덜 쓰지만 생김새의 잔 부분을 덜 지킨다
   // 자동: 그래픽 카드가 없으면(CPU) 빠르게, 있으면 또렷하게. 어느 쪽이든 원래 그림보다 크게 읽지는 않는다
   const refSize = el('select', { id: 'img-refsize', 'aria-label': '기준 그림을 읽는 크기', onchange: () => { saveComfySettings({ refMegapixels: refSize.value === 'auto' ? null : Number(refSize.value) }); updateRefNote(comfyInfo()); } },
-    el('option', { value: 'auto' }, '자동 (그래픽 카드가 없으면 빠르게)'), el('option', { value: '1' }, '또렷하게'), el('option', { value: '0.5' }, '보통'), el('option', { value: '0.25' }, '빠르게 (작게 읽음)'));
-  refSize.value = ['1', '0.5', '0.25'].includes(String(loadComfySettings().refMegapixels)) ? String(loadComfySettings().refMegapixels) : 'auto';
+    el('option', { value: 'auto' }, '자동 (그래픽 카드가 없으면 빠르게)'), el('option', { value: '1' }, '또렷하게'), el('option', { value: '0.5' }, '보통'), el('option', { value: '0.25' }, '빠르게 (작게 읽음)'), el('option', { value: '0.1' }, '가장 빠르게 (더 작게 읽음)'));
+  refSize.value = ['1', '0.5', '0.25', '0.1'].includes(String(loadComfySettings().refMegapixels)) ? String(loadComfySettings().refMegapixels) : 'auto';
   const refNote = el('span', { class: 'hint', id: 'img-refsize-note' });
   const refRow = el('label', { class: 'mini-field', hidden: true }, el('span', {}, '캐릭터 기준 그림을 읽는 크기'), refSize, refNote);
   // 그래픽 카드 없는 PC에서 그릴 크기: 자동이면 고른 크기의 3/4로 그린다(그리는 계산이 거의 절반)
@@ -205,7 +205,7 @@ export function initImageTab(root) {
   };
   // 그래픽 카드 없는 PC에서 「자동」이면 작게 읽는다는 것을 알려 준다
   const updateRefNote = (info) => {
-    refNote.textContent = refSize.value === 'auto' && info?.deviceType === 'cpu' ? '그래픽 카드 없이(CPU) 도는 ComfyUI라 512×512 크기로 작게 읽어 빠르게 그립니다.' : '';
+    refNote.textContent = refSize.value === 'auto' && info?.deviceType === 'cpu' ? '그래픽 카드 없이(CPU) 도는 ComfyUI라 약 320×320 크기로 작게 읽어 빠르게 그립니다.' : '';
   };
   const fillCheckpoints = (info) => {
     const list = info?.lists?.checkpoints || [];

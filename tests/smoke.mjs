@@ -941,16 +941,16 @@ await step('그래픽 카드 없는 PC: 캐릭터 기준 그림을 자동으로 
     await draw();
     assert(scales() === '0.49', '원래 크기보다 키워 읽음: ' + scales());
     assert((await page.textContent('#img-refsize-note')) === '', '그래픽 카드가 있는데 작게 읽는다고 안내함');
-    // 그래픽 카드 없음(CPU) + 자동: 0.25 메가화소(512×512)로 작게 읽고, 그렇게 한다고 알려 준다
+    // 그래픽 카드 없음(CPU) + 자동: 0.1 메가화소(약 320×320)로 작게 읽고, 그렇게 한다고 알려 준다 (달이 기준 그림 960×540 → 0.1)
     mock.state.cpu = true;
     await reconnect(/연결됨 · CPU \(그래픽 카드 없음\)/);
-    await waitText('#img-refsize-note', /그래픽 카드 없이\(CPU\).*512×512/);
+    await waitText('#img-refsize-note', /그래픽 카드 없이\(CPU\).*약 320×320/);
     // 대본 탭도 장면 그림이 오래 걸린다고 미리 알려 준다
     await page.click('.tabs button[data-tab=script]');
-    await waitText('#script-engine-note', /그래픽 카드 없이\(CPU\).*약 8분.*3\/4 크기/);
+    await waitText('#script-engine-note', /그래픽 카드 없이\(CPU\).*약 4분 30초.*3\/4 크기/);
     await page.click('.tabs button[data-tab=image]');
     await draw();
-    assert(scales() === '0.25', '그래픽 카드 없는 PC에서 작게 읽지 않음: ' + scales());
+    assert(scales() === '0.1', '그래픽 카드 없는 PC에서 작게 읽지 않음: ' + scales());
     // 직접 고른 값은 CPU에서도 따른다 — 단, 원래보다 키우지는 않는다
     await page.selectOption('#img-refsize', '1');
     assert((await page.textContent('#img-refsize-note')) === '', '직접 고른 크기인데 자동 안내가 남음');
@@ -959,6 +959,11 @@ await step('그래픽 카드 없는 PC: 캐릭터 기준 그림을 자동으로 
     await page.selectOption('#img-refsize', '0.25');
     await draw();
     assert(scales() === '0.25', '직접 고른 크기(빠르게)를 따르지 않음: ' + scales());
+    // 「가장 빠르게」(0.1)도 고를 수 있고, 새로 고쳐도 그대로 남는다
+    await page.selectOption('#img-refsize', '0.1');
+    await draw();
+    assert(scales() === '0.1', '직접 고른 크기(가장 빠르게)를 따르지 않음: ' + scales());
+    assert(await page.evaluate(() => JSON.parse(localStorage.getItem('smoothie:comfy:v1')).refMegapixels) === 0.1, '「가장 빠르게」가 저장되지 않음');
     // AI 영상 탭: 메모리를 아끼는 옵션 없이 켠 CPU ComfyUI 면 붙일 옵션을 알려 준다 (진짜 /system_stats 의 argv 로 안다)
     mock.state.argv = ['main.py', '--cpu', '--enable-cors-header', 'http://127.0.0.1'];
     await reconnect(/CPU/);

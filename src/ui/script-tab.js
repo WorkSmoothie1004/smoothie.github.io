@@ -128,7 +128,7 @@ export function initScriptTab(root) {
     engineNote.textContent = `장면 그림은 이미지 탭에서 고른 엔진(지금: ${ENGINE_NAMES[state.engine] || state.engine})으로 그립니다.`
       + (state.engine === 'cloud' ? ' 무료 클라우드는 한 장에 1분 가까이 기다릴 수 있고, 캐릭터는 설명만 보고 그려 장면마다 조금씩 달라집니다. 생김새를 똑같이 지키려면 「내 PC」 엔진을 쓰세요.' : '')
       // 그래픽 카드 없는 PC: 미리 알려 둔다 (숫자는 개발용 서버에서 잰 것 — ROADMAP 12/23)
-      + (state.engine === 'comfy' && comfyInfo()?.deviceType === 'cpu' ? ' 지금 연결된 내 PC는 그래픽 카드 없이(CPU) 돌아 장면 그림 한 장에 몇 분에서 10분 가까이 걸립니다(개발용 서버 4코어에서 세로 장면 한 장 약 8분). 그래서 장면은 3/4 크기(세로 544×960)로 그리고 캐릭터 기준 그림도 작게 읽습니다. 목소리는 그동안 함께 만듭니다.' : '');
+      + (state.engine === 'comfy' && comfyInfo()?.deviceType === 'cpu' ? ' 지금 연결된 내 PC는 그래픽 카드 없이(CPU) 돌아 장면 그림 한 장에 몇 분씩 걸립니다(개발용 서버 4코어에서 세로 장면 한 장 약 4분 30초, ComfyUI를 켜고 처음 한 장은 모델을 읽느라 더 걸림). 그래서 장면은 3/4 크기(세로 544×960)로 그리고 캐릭터 기준 그림도 작게 읽습니다. 목소리는 그동안 함께 만듭니다.' : '');
   }
 
   const stateLabel = { wait: '기다리는 중', draw: '그림 그리는 중', voice: '목소리 만드는 중', done: '완료', fail: '멈춤' };

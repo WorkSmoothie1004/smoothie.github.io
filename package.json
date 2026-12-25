@@ -1,0 +1,13 @@
+{
+  "name": "smoothie-studio",
+  "version": "0.20.0",
+  "private": true,
+  "type": "module",
+  "description": "무료 브라우저 AI 이미지·영상 생성 스튜디오 (빌드 과정 없는 정적 사이트)",
+  "scripts": {
+    "start": "node tests/server.mjs 8080",
+    "test": "node tests/smoke.mjs",
+    "test:online": "node tests/smoke.mjs --online",
+    "test:comfy": "node tests/smoke.mjs --comfy=http://127.0.0.1:8188"
+  }
+}
